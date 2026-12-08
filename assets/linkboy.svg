@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e1e2e"/>
+      <stop offset="100%" stop-color="#11111b"/>
+    </linearGradient>
+    <linearGradient id="shell" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#89b4fa"/>
+      <stop offset="100%" stop-color="#74c7ec"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="54" fill="url(#bg)"/>
+  <!-- GBA-inspired rounded wide silhouette -->
+  <rect x="24" y="64" width="208" height="128" rx="34" fill="url(#shell)"/>
+  <!-- Inner screen bezel -->
+  <rect x="74" y="80" width="108" height="84" rx="10" fill="#181825"/>
+  <!-- Glowing GBA screen with Link Cable bolt -->
+  <rect x="82" y="88" width="92" height="68" rx="5" fill="#1e1e2e"/>
+  <path d="M134 96 L112 124 L126 124 L120 148 L144 118 L130 118 Z" fill="#a6e3a1"/>
+  <!-- D-Pad -->
+  <rect x="44" y="106" width="12" height="36" rx="3" fill="#181825"/>
+  <rect x="32" y="118" width="36" height="12" rx="3" fill="#181825"/>
+  <!-- A / B Buttons -->
+  <circle cx="206" cy="116" r="9" fill="#f38ba8"/>
+  <circle cx="190" cy="134" r="9" fill="#fab387"/>
+</svg>
