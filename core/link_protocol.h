@@ -26,7 +26,8 @@ typedef enum {
     PKT_PONG         = 0x31,
     PKT_DISCONNECT   = 0xFF,
     PKT_SAVE_STATE   = 0x40,  /* Multiplayer save state sync */
-    PKT_LOAD_STATE   = 0x41   /* Multiplayer load state sync */
+    PKT_LOAD_STATE   = 0x41,  /* Multiplayer load state sync */
+    PKT_PAUSE_SYNC   = 0x50   /* Pause/resume synchronization */
 } GBALinkPacketType;
 
 /* Packet Header (Fixed 8 Bytes) */
@@ -82,12 +83,18 @@ typedef struct {
     uint64_t timestamp_us;
 } GBAPacketPingPong;
 
-/* PKT_SAVE_STATE Payload */
+/* PKT_PAUSE_SYNC Payload - synchronize pause state between host/guest */
+typedef struct {
+    uint8_t is_paused;  /* 1 = pause, 0 = resume */
+} GBAPacketPauseSync;
+
+/* PKT_SAVE_STATE Payload (meta packet, followed by blob chunks) */
 typedef struct {
     uint32_t slot;
-    uint32_t crc32;
-    uint32_t data_size;
-    /* Compressed data follows */
+    uint32_t crc32;      /* crc32 of the compressed blob */
+    uint32_t data_size;  /* compressed blob size */
+    uint32_t raw_size;   /* decompressed size (exact uncompress target) */
+    /* Compressed data follows in PKT_SAVE_STATE chunks (own headers) */
 } GBAPacketSaveState;
 
 /* PKT_LOAD_STATE Payload */
@@ -95,8 +102,11 @@ typedef struct {
     uint32_t slot;
     uint32_t crc32;
     uint32_t data_size;
-    /* Compressed data follows */
+    uint32_t raw_size;
 } GBAPacketLoadState;
+
+#define GBA_LINK_MAX_STATE_SIZE (8u * 1024u * 1024u)
+#define GBA_LINK_STATE_CHUNK 32768u
 #pragma pack(pop)
 
 #define GBA_LINK_RECV_WOULDBLOCK -4
@@ -107,6 +117,14 @@ bool gba_link_header_validate(const GBALinkHeader* hdr);
 void gba_link_configure_socket(int socket_fd);
 
 int gba_link_send_packet(int socket_fd, GBALinkPacketType type, uint8_t player_id, const void* payload, uint16_t len);
+/* Send meta packet then blob in <=GBA_LINK_STATE_CHUNK packets, each with its
+ * own header (replaces truncating (uint16_t)compBound single send). */
+int gba_link_send_state_blob(int socket_fd, GBALinkPacketType type, uint8_t player_id,
+                             const void* meta, size_t meta_len, const uint8_t* blob, size_t blob_len);
+/* Receive blob chunks for a validated meta (data_size bytes) into buffer. */
+int gba_link_recv_state_blob(int socket_fd, GBALinkPacketType type, uint8_t* buffer, size_t buffer_len, uint32_t blob_len);
+uint32_t gba_link_crc32(const uint8_t* data, size_t len);
+bool gba_link_state_meta_valid(uint32_t slot, uint32_t crc32, uint32_t data_size, uint32_t raw_size, uint32_t computed_crc32);
 int gba_link_recv_header(int socket_fd, GBALinkHeader* hdr);
 int gba_link_recv_payload(int socket_fd, const GBALinkHeader* hdr, void* buffer, size_t max_buf_len);
 

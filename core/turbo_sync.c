@@ -8,7 +8,7 @@ bool gba_turbo_is_valid_multiplier(uint8_t m) {
 }
 
 static uint32_t compute_frame_us(uint8_t multiplier) {
-    if (multiplier == GBA_SPEED_MAX) return 0;
+    if (multiplier == GBA_SPEED_MAX) return GBA_MAX_FRAME_US; /* capped: no hot spin */
     if (multiplier == GBA_SPEED_0_25X) return GBA_BASE_FRAME_US * 4;
     if (multiplier == GBA_SPEED_0_50X) return GBA_BASE_FRAME_US * 2;
     if (multiplier == GBA_SPEED_0_75X) return (GBA_BASE_FRAME_US * 4) / 3;
@@ -88,7 +88,21 @@ bool gba_turbo_is_active(const GBATurboCoordinator* tc) {
 }
 
 uint32_t gba_turbo_get_frame_us(const GBATurboCoordinator* tc) {
-    return tc ? tc->target_frame_us : GBA_BASE_FRAME_US;
+    uint32_t d = tc ? tc->target_frame_us : GBA_BASE_FRAME_US;
+    return d ? d : GBA_MAX_FRAME_US; /* defensive: never return a spin deadline */
+}
+
+uint32_t gba_turbo_frames_per_tick(const GBATurboCoordinator* tc) { (void)tc; return 1; }
+uint32_t gba_turbo_frameskip_for(const GBATurboCoordinator* tc) { (void)tc; return 0; }
+
+bool gba_turbo_audio_keep(const GBATurboCoordinator* tc, uint32_t sample_ctr) {
+    if (!tc || !tc->effective_turbo) return true;
+    uint8_t m = tc->multiplier;
+    if (m == GBA_SPEED_0_25X || m == GBA_SPEED_0_50X || m == GBA_SPEED_0_75X) return true;
+    if (m >= 4 && m <= 16) return false; /* >=4x: drop audio (ring drains to live edge) */
+    if (m == GBA_SPEED_MAX) return false;
+    if (m >= 2 && m <= 3) return (sample_ctr % m) == 0;
+    return true;
 }
 
 void gba_turbo_format_label(uint8_t multiplier, bool active, char* out, size_t out_len) {

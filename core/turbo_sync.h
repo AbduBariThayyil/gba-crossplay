@@ -11,6 +11,9 @@ extern "C" {
 #endif
 
 #define GBA_BASE_FRAME_US 16742 /* ~59.7275 FPS */
+/* Capped floor for MAX/unbounded: fastest pacing deadline (~4000 fps nominal).
+ * Prevents the old 0-us hot spin that starved the OS/audio/network threads. */
+#define GBA_MAX_FRAME_US 250
 
 /* Speed multiplier codes stored in uint8_t GBAPacketTurbo.multiplier:
  *   25  = 0.25x slow-mo
@@ -51,8 +54,17 @@ bool gba_turbo_set_remote(GBATurboCoordinator* tc, uint8_t player_id, bool activ
 /* Returns whether custom speed (slow/fast/max) is currently active */
 bool gba_turbo_is_active(const GBATurboCoordinator* tc);
 
-/* Returns current target frame delay in microseconds (0 = unbounded MAX) */
+/* Returns current target frame delay in microseconds.
+ * MAX is capped at GBA_MAX_FRAME_US (never 0). This single deadline is the
+ * ONLY pacing mechanism every frontend may use: frames_per_tick is always 1
+ * and frameskip is always 0, so speed can never triple-count. */
 uint32_t gba_turbo_get_frame_us(const GBATurboCoordinator* tc);
+uint32_t gba_turbo_frames_per_tick(const GBATurboCoordinator* tc);
+uint32_t gba_turbo_frameskip_for(const GBATurboCoordinator* tc);
+
+/* Audio policy at high speed: keep sample at 2x/3x (decimation), drop at
+ * >=4x and MAX (avoids pitch/alias garbage and queue buildup). */
+bool gba_turbo_audio_keep(const GBATurboCoordinator* tc, uint32_t sample_ctr);
 
 /* Formats a human-readable speed label (e.g. "0.5x", "2x", "MAX") */
 void gba_turbo_format_label(uint8_t multiplier, bool active, char* out, size_t out_len);

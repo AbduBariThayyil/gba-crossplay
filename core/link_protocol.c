@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <poll.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -35,6 +36,10 @@ void gba_link_configure_socket(int socket_fd) {
 #ifdef SO_NOSIGPIPE
     setsockopt(socket_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+    /* Permanently non-blocking (set once): all recv paths are poll-bounded,
+     * so no frontend ever needs to toggle O_NONBLOCK with fcntl again. */
+    int flags = fcntl(socket_fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(socket_fd, F_SETFL, flags | O_NONBLOCK);
 }
 
 static int send_all(int fd, const void* data, size_t total_bytes) {
@@ -122,4 +127,60 @@ int gba_link_recv_payload(int socket_fd, const GBALinkHeader* hdr, void* buffer,
     if (ret <= 0) return ret;
 
     return ret;
+}
+
+uint32_t gba_link_crc32(const uint8_t* data, size_t len) {
+    static uint32_t table[256];
+    static int table_ready = 0;
+    if (!table_ready) {
+        for (uint32_t n = 0; n < 256; n++) {
+            uint32_t c = n;
+            for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            table[n] = c;
+        }
+        table_ready = 1;
+    }
+    if (!data) return 0;
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    return crc ^ 0xFFFFFFFFu;
+}
+
+bool gba_link_state_meta_valid(uint32_t slot, uint32_t crc32, uint32_t data_size, uint32_t raw_size, uint32_t computed_crc32) {
+    (void)crc32;
+    if (slot < 1 || slot > 9) return false;
+    if (data_size == 0 || data_size > GBA_LINK_MAX_STATE_SIZE) return false;
+    if (raw_size == 0 || raw_size > GBA_LINK_MAX_STATE_SIZE) return false;
+    if (computed_crc32 != 0 && computed_crc32 != crc32) return false;
+    return true;
+}
+
+int gba_link_send_state_blob(int socket_fd, GBALinkPacketType type, uint8_t player_id,
+                             const void* meta, size_t meta_len, const uint8_t* blob, size_t blob_len) {
+    if (socket_fd < 0 || !meta || meta_len == 0 || meta_len > 65535u || !blob || blob_len == 0) return -1;
+    if (gba_link_send_packet(socket_fd, type, player_id, meta, (uint16_t)meta_len) < 0) return -1;
+    size_t off = 0;
+    while (off < blob_len) {
+        size_t chunk = blob_len - off;
+        if (chunk > GBA_LINK_STATE_CHUNK) chunk = GBA_LINK_STATE_CHUNK;
+        if (gba_link_send_packet(socket_fd, type, player_id, blob + off, (uint16_t)chunk) < 0) return -1;
+        off += chunk;
+    }
+    return 0;
+}
+
+int gba_link_recv_state_blob(int socket_fd, GBALinkPacketType type, uint8_t* buffer, size_t buffer_len, uint32_t blob_len) {
+    if (socket_fd < 0 || !buffer || blob_len == 0 || blob_len > buffer_len) return -1;
+    size_t got = 0;
+    while (got < blob_len) {
+        GBALinkHeader hdr;
+        int r = gba_link_recv_header(socket_fd, &hdr);
+        if (r <= 0) return -1;
+        if (hdr.type != (uint8_t)type) return -2;
+        if (hdr.length == 0 || got + hdr.length > blob_len) return -3;
+        int pr = gba_link_recv_payload(socket_fd, &hdr, buffer + got, hdr.length);
+        if (pr <= 0) return -1;
+        got += (size_t)pr;
+    }
+    return (int)got;
 }

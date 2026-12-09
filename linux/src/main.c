@@ -969,12 +969,7 @@ int main(int argc, char** argv) {
         }
 
         hud.is_rewinding = rewind_hold;
-        int batch = 1;
-        if (!rewind_hold && gba_turbo_is_active(turbo) && turbo->multiplier >= 2 && turbo->multiplier <= 16) {
-            batch = (int)turbo->multiplier;
-        } else if (!rewind_hold && gba_turbo_is_active(turbo) && turbo->multiplier == GBA_SPEED_MAX) {
-            batch = 8;
-        }
+        int batch = 1; /* single pacing mechanism: deadline only, no batching */
 
         if (rewind_hold) {
             gba_emulator_set_keys(emu, base_keys);
@@ -1063,17 +1058,9 @@ int main(int argc, char** argv) {
             SDL_RenderPresent(renderer);
         }
 
-        /* Timing: Fixed-cadence monotonic deadline (60Hz batching for 2x..16x) */
-        uint32_t target_delay;
-        if (rewind_hold) {
-            target_delay = GBA_BASE_FRAME_US;
-        } else if (gba_turbo_is_active(turbo) && turbo->multiplier == GBA_SPEED_MAX) {
-            target_delay = 0;
-        } else if (gba_turbo_is_active(turbo) && turbo->multiplier >= 2 && turbo->multiplier <= 16) {
-            target_delay = GBA_BASE_FRAME_US;
-        } else {
-            target_delay = gba_turbo_get_frame_us(turbo);
-        }
+        /* Timing: single monotonic deadline from the shared turbo coordinator.
+         * MAX is capped at GBA_MAX_FRAME_US in core, so no hot 0-us spin. */
+        uint32_t target_delay = rewind_hold ? GBA_BASE_FRAME_US : gba_turbo_get_frame_us(turbo);
         if (target_delay > 0) {
             last_frame_time += target_delay;
             uint64_t now_us = get_time_us();

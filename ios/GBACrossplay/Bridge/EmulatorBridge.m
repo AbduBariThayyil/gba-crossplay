@@ -71,6 +71,7 @@ struct IOSAVStream {
     pthread_t _beaconThread;
     volatile bool _beaconRunning;
     uint16_t _hostPort;
+    BOOL _isHost;
 
     /* AudioQueue PCM output */
     AudioQueueRef _audioQueue;
@@ -111,28 +112,12 @@ static void s_av_post_audio(struct mAVStream* stream, int16_t left, int16_t righ
     if (!b) return;
 
     b->_samplePollCounter++;
-    if (b->_socketFd >= 0 && b->_playerId != 0 && (b->_samplePollCounter & 63) == 0) {
-        [b processNetworkPackets];
-    }
-
+    /* Network polled only on emu thread (stepFrame/SIO), never from audio callback. */
     bool turboOn = gba_turbo_is_active(&b->_turbo);
     uint8_t mult = b->_turbo.multiplier;
     int16_t outL = left;
     int16_t outR = right;
-    if (turboOn) {
-        if (mult == GBA_SPEED_MAX || (mult >= 2 && mult <= 16)) {
-            uint32_t target = (mult == GBA_SPEED_MAX) ? 16 : (uint32_t)mult;
-            b->_turboAccL += left;
-            b->_turboAccR += right;
-            b->_turboAccCount++;
-            if (b->_turboAccCount < target) return;
-            outL = (int16_t)(b->_turboAccL / (int32_t)b->_turboAccCount);
-            outR = (int16_t)(b->_turboAccR / (int32_t)b->_turboAccCount);
-            b->_turboAccL = 0; b->_turboAccR = 0; b->_turboAccCount = 0;
-        }
-    } else {
-        b->_turboAccL = 0; b->_turboAccR = 0; b->_turboAccCount = 0;
-    }
+    if (!gba_turbo_audio_keep(&b->_turbo, b->_samplePollCounter)) return; /* >=4x/MAX: drop (ring drains to live) */
 
     if ((b->_ringWrite - b->_ringRead) > 4096) return;
 
@@ -308,35 +293,11 @@ static void* s_beacon_worker(void* arg) {
 
 - (void)pushAudioLeft:(int16_t)left right:(int16_t)right {
     _samplePollCounter++;
-    if (_socketFd >= 0 && _playerId != 0 && (_samplePollCounter & 63) == 0) {
-        [self processNetworkPackets];
-    }
-
     bool turboOn = gba_turbo_is_active(&_turbo);
     uint8_t mult = _turbo.multiplier;
     int16_t outL = left;
     int16_t outR = right;
-    if (turboOn) {
-        if (mult == GBA_SPEED_MAX) {
-            _turboAccL += left;
-            _turboAccR += right;
-            _turboAccCount++;
-            if (_turboAccCount < 16) return;
-            outL = (int16_t)(_turboAccL / (int32_t)_turboAccCount);
-            outR = (int16_t)(_turboAccR / (int32_t)_turboAccCount);
-            _turboAccL = 0; _turboAccR = 0; _turboAccCount = 0;
-        } else if (mult >= 2 && mult <= 16) {
-            _turboAccL += left;
-            _turboAccR += right;
-            _turboAccCount++;
-            if (_turboAccCount < mult) return;
-            outL = (int16_t)(_turboAccL / (int32_t)_turboAccCount);
-            outR = (int16_t)(_turboAccR / (int32_t)_turboAccCount);
-            _turboAccL = 0; _turboAccR = 0; _turboAccCount = 0;
-        }
-    } else {
-        _turboAccL = 0; _turboAccR = 0; _turboAccCount = 0;
-    }
+    if (!gba_turbo_audio_keep(&_turbo, _samplePollCounter)) return;
 
     int repeat = 1;
     if (turboOn && mult == GBA_SPEED_0_50X) repeat = 2;
@@ -595,6 +556,13 @@ static void* s_beacon_worker(void* arg) {
     dispatch_sync(_emuQueue, ^{
         if (!_core) return;
 
+        /* Broadcast pause to guest FIRST so they pause before saving */
+        if (_socketFd >= 0) {
+            GBAPacketPauseSync pausePkt = { .is_paused = 1 };
+            gba_link_send_packet(_socketFd, PKT_PAUSE_SYNC, _playerId, &pausePkt, sizeof(pausePkt));
+            usleep(5000); // Give guest time to process
+        }
+
         /* Serialize save state to memory */
         struct VFile* vf = VFileMemChunk(NULL, 0);
         if (!vf) return;
@@ -613,12 +581,10 @@ static void* s_beacon_worker(void* arg) {
                             if (_socketFd >= 0) {
                                 GBAPacketSaveState pkt;
                                 pkt.slot = (uint32_t)slot;
-                                pkt.crc32 = 0; // TODO: compute CRC
+                                pkt.crc32 = gba_link_crc32(comp, compBound);
                                 pkt.data_size = (uint32_t)compBound;
-
-                                if (gba_link_send_packet(_socketFd, PKT_SAVE_STATE, _playerId, &pkt, sizeof(pkt)) == 0) {
-                                    gba_link_send_packet(_socketFd, PKT_SAVE_STATE, _playerId, comp, (uint16_t)compBound);
-                                }
+                                pkt.raw_size = (uint32_t)sz;
+                                gba_link_send_state_blob(_socketFd, PKT_SAVE_STATE, _playerId, &pkt, sizeof(pkt), comp, compBound);
                             }
                             /* Save locally */
                             ok = mCoreSaveState(_core, mpSlot, 0);
@@ -630,6 +596,12 @@ static void* s_beacon_worker(void* arg) {
             }
         }
         vf->close(vf);
+
+        /* Resume emulation */
+        if (_socketFd >= 0) {
+            GBAPacketPauseSync resumePkt = { .is_paused = 0 };
+            gba_link_send_packet(_socketFd, PKT_PAUSE_SYNC, _playerId, &resumePkt, sizeof(resumePkt));
+        }
     });
     return ok;
 }
@@ -643,10 +615,21 @@ static void* s_beacon_worker(void* arg) {
     dispatch_sync(_emuQueue, ^{
         if (!_core) return;
 
+        /* Pause emulation during load to prevent race conditions */
+        BOOL wasPaused = _isPaused;
+        _isPaused = YES;
+
+        /* Broadcast pause to guest FIRST so they pause before loading */
+        if (_socketFd >= 0) {
+            GBAPacketPauseSync pausePkt = { .is_paused = 1 };
+            gba_link_send_packet(_socketFd, PKT_PAUSE_SYNC, _playerId, &pausePkt, sizeof(pausePkt));
+            usleep(5000); // Give guest time to process
+        }
+
         /* Load locally first */
         ok = mCoreLoadState(_core, mpSlot, 0);
 
-        /* Broadcast to guest */
+        /* Broadcast load state to guest */
         if (ok && _socketFd >= 0) {
             struct VFile* vf = VFileMemChunk(NULL, 0);
             if (vf && mCoreSaveStateNamed(_core, vf, 0)) {
@@ -661,12 +644,10 @@ static void* s_beacon_worker(void* arg) {
                             if (comp && compress2(comp, &compBound, raw, (uLong)sz, Z_BEST_SPEED) == Z_OK) {
                                 GBAPacketLoadState pkt;
                                 pkt.slot = (uint32_t)slot;
-                                pkt.crc32 = 0;
+                                pkt.crc32 = gba_link_crc32(comp, compBound);
                                 pkt.data_size = (uint32_t)compBound;
-
-                                if (gba_link_send_packet(_socketFd, PKT_LOAD_STATE, _playerId, &pkt, sizeof(pkt)) == 0) {
-                                    gba_link_send_packet(_socketFd, PKT_LOAD_STATE, _playerId, comp, (uint16_t)compBound);
-                                }
+                                pkt.raw_size = (uint32_t)sz;
+                                gba_link_send_state_blob(_socketFd, PKT_LOAD_STATE, _playerId, &pkt, sizeof(pkt), comp, compBound);
                             }
                             if (comp) free(comp);
                         }
@@ -675,6 +656,13 @@ static void* s_beacon_worker(void* arg) {
                 }
                 vf->close(vf);
             }
+        }
+
+        /* Resume emulation */
+        _isPaused = wasPaused;
+        if (!wasPaused && _socketFd >= 0) {
+            GBAPacketPauseSync resumePkt = { .is_paused = 0 };
+            gba_link_send_packet(_socketFd, PKT_PAUSE_SYNC, _playerId, &resumePkt, sizeof(resumePkt));
         }
     });
     return ok;
@@ -693,7 +681,14 @@ static void* s_beacon_worker(void* arg) {
 }
 
 - (void)setPaused:(BOOL)paused {
+    if (_isPaused == paused) return;
     _isPaused = paused;
+
+    /* Broadcast pause state to guest to prevent desync */
+    if (_socketFd >= 0 && _playerId == 0) {
+        GBAPacketPauseSync pkt = { .is_paused = paused ? 1 : 0 };
+        gba_link_send_packet(_socketFd, PKT_PAUSE_SYNC, _playerId, &pkt, sizeof(pkt));
+    }
 }
 
 - (void)setTurboActive:(BOOL)active {
@@ -902,27 +897,9 @@ static void* s_emu_thread_main(void* arg) {
             [self stepFrame];
             pthread_mutex_unlock(&_coreMutex);
         }
-        bool turboOn = gba_turbo_is_active(&_turbo);
-        uint8_t mult = _turbo.multiplier;
-        uint32_t frameDelayUs;
-        if (_rewindActive && _socketFd < 0) {
-            frameDelayUs = kDisplayFrameUs;
-        } else if (turboOn && mult == GBA_SPEED_MAX) {
-            frameDelayUs = 0;
-        } else if (turboOn && mult >= 2 && mult <= 16) {
-            frameDelayUs = kDisplayFrameUs; /* stepFrame batches mult frames per 60Hz tick */
-        } else if (!turboOn) {
-            frameDelayUs = kDisplayFrameUs;
-        } else {
-            frameDelayUs = gba_turbo_get_frame_us(&_turbo);
-        }
-        if (frameDelayUs == 0) {
-            /* Unbounded fast-forward: minimal yield to prevent starvation */
-            struct timespec ts = {0, 50000};
-            nanosleep(&ts, NULL);
-            nextDeadlineNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            continue;
-        }
+        uint32_t frameDelayUs = (_rewindActive && _socketFd < 0) ? kDisplayFrameUs : gba_turbo_get_frame_us(&_turbo);
+        /* Single pacing mechanism. MAX is capped (GBA_MAX_FRAME_US) in core:
+         * no 50us hot spin, no batching, no frameskip stacking. */
         nextDeadlineNs += (uint64_t)frameDelayUs * NSEC_PER_USEC;
         uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         if (nowNs > nextDeadlineNs + 4ULL * kDisplayFrameUs * NSEC_PER_USEC) {
@@ -944,8 +921,8 @@ static void* s_emu_thread_main(void* arg) {
     if (hdr->type == PKT_TURBO_STATE) {
         GBAPacketTurbo pkt;
         if (gba_link_recv_payload(_socketFd, hdr, &pkt, sizeof(pkt)) > 0) {
-            if (pkt.multiplier >= 2 && pkt.multiplier <= 8) {
-                _turbo.multiplier = pkt.multiplier;
+            if (gba_turbo_is_valid_multiplier(pkt.multiplier)) {
+                gba_turbo_set_multiplier(&_turbo, pkt.multiplier);
             }
             gba_turbo_set_remote(&_turbo, hdr->player_id, pkt.is_turbo == 1);
         }
@@ -1003,9 +980,11 @@ static void* s_emu_thread_main(void* arg) {
             /* Guest: receive and apply save state */
             GBAPacketSaveState pkt;
             if (gba_link_recv_payload(_socketFd, hdr, &pkt, sizeof(pkt)) > 0) {
+                if (!gba_link_state_meta_valid(pkt.slot, pkt.crc32, pkt.data_size, pkt.raw_size, 0)) return true;
                 uint8_t* comp = (uint8_t*)malloc(pkt.data_size);
-                if (comp && gba_link_recv_payload(_socketFd, hdr, comp, pkt.data_size) > 0) {
-                    uLongf destLen = (uLongf)(pkt.data_size * 4); // rough estimate
+                if (comp && gba_link_recv_state_blob(_socketFd, PKT_SAVE_STATE, comp, pkt.data_size, pkt.data_size) > 0
+                    && gba_link_crc32(comp, pkt.data_size) == pkt.crc32) {
+                    uLongf destLen = (uLongf)pkt.raw_size;
                     uint8_t* raw = (uint8_t*)malloc(destLen);
                     if (raw && uncompress(raw, &destLen, comp, (uLong)pkt.data_size) == Z_OK) {
                         struct VFile* vf = VFileMemChunk(raw, (size_t)destLen);
@@ -1026,9 +1005,11 @@ static void* s_emu_thread_main(void* arg) {
             /* Guest: receive and apply load state */
             GBAPacketLoadState pkt;
             if (gba_link_recv_payload(_socketFd, hdr, &pkt, sizeof(pkt)) > 0) {
+                if (!gba_link_state_meta_valid(pkt.slot, pkt.crc32, pkt.data_size, pkt.raw_size, 0)) return true;
                 uint8_t* comp = (uint8_t*)malloc(pkt.data_size);
-                if (comp && gba_link_recv_payload(_socketFd, hdr, comp, pkt.data_size) > 0) {
-                    uLongf destLen = (uLongf)(pkt.data_size * 4);
+                if (comp && gba_link_recv_state_blob(_socketFd, PKT_LOAD_STATE, comp, pkt.data_size, pkt.data_size) > 0
+                    && gba_link_crc32(comp, pkt.data_size) == pkt.crc32) {
+                    uLongf destLen = (uLongf)pkt.raw_size;
                     uint8_t* raw = (uint8_t*)malloc(destLen);
                     if (raw && uncompress(raw, &destLen, comp, (uLong)pkt.data_size) == Z_OK) {
                         struct VFile* vf = VFileMemChunk(raw, (size_t)destLen);
@@ -1045,6 +1026,15 @@ static void* s_emu_thread_main(void* arg) {
             }
         }
         return true;
+    } else if (hdr->type == PKT_PAUSE_SYNC) {
+        if (_playerId != 0) {
+            /* Guest: sync pause state from host */
+            GBAPacketPauseSync pkt;
+            if (gba_link_recv_payload(_socketFd, hdr, &pkt, sizeof(pkt)) > 0) {
+                _isPaused = pkt.is_paused ? YES : NO;
+            }
+        }
+        return true;
     } else {
         char sink[256];
         gba_link_recv_payload(_socketFd, hdr, sink, sizeof(sink));
@@ -1054,11 +1044,7 @@ static void* s_emu_thread_main(void* arg) {
 
 - (void)processNetworkPackets {
     if (_socketFd < 0) return;
-
-    int flags = fcntl(_socketFd, F_GETFL, 0);
-    fcntl(_socketFd, F_SETFL, flags | O_NONBLOCK);
-
-    GBALinkHeader hdr;
+    GBALinkHeader hdr; /* socket permanently nonblocking (configure_socket) */
     while (_socketFd >= 0) {
         int r = gba_link_recv_header(_socketFd, &hdr);
         if (r == GBA_LINK_RECV_WOULDBLOCK) break;
@@ -1069,9 +1055,6 @@ static void* s_emu_thread_main(void* arg) {
         if (![self handleIncomingHeader:&hdr gotSIO:NULL outReply:NULL]) break;
     }
 
-    if (_socketFd >= 0) {
-        fcntl(_socketFd, F_SETFL, flags);
-    }
 }
 
 - (uint16_t)handleSIOWriteAddress:(uint32_t)address value:(uint16_t)value {
@@ -1105,11 +1088,9 @@ static void* s_emu_thread_main(void* arg) {
                     GBAPacketSIOMulti clientPkt;
                     memset(&clientPkt, 0, sizeof(clientPkt));
 
-                    int flags = fcntl(_socketFd, F_GETFL, 0);
-                    fcntl(_socketFd, F_SETFL, flags | O_NONBLOCK);
-
-                    /* Extended timeout for Gen 3 multiplayer handshake (Pokémon Quetzal needs ~50-100ms) */
-                    for (int attempt = 0; attempt < 120 && !gotReply && _socketFd >= 0; attempt++) {
+                    /* Extended timeout for SIO reply (Gen 3 multiplayer handshake needs ~50-100ms) */
+                    int maxAttempts = 120;
+                    for (int attempt = 0; attempt < maxAttempts && !gotReply && _socketFd >= 0; attempt++) {
                         GBALinkHeader replyHdr;
                         int r = gba_link_recv_header(_socketFd, &replyHdr);
                         if (r > 0) {
@@ -1122,10 +1103,6 @@ static void* s_emu_thread_main(void* arg) {
                             [self disconnect];
                             break;
                         }
-                    }
-
-                    if (_socketFd >= 0) {
-                        fcntl(_socketFd, F_SETFL, flags);
                     }
 
                     if (gotReply && _gba) {
@@ -1205,16 +1182,7 @@ static void* s_emu_thread_main(void* arg) {
             }
         } else {
             bool turboOn = gba_turbo_is_active(&_turbo);
-            bool isMax = (turboOn && _turbo.multiplier == GBA_SPEED_MAX);
-            if (_gba) {
-                if (isMax) {
-                    _gba->video.frameskip = 7;
-                } else if (turboOn && _turbo.multiplier >= 3 && _turbo.multiplier <= 16) {
-                    _gba->video.frameskip = _turbo.multiplier - 1;
-                } else {
-                    _gba->video.frameskip = 0;
-                }
-            }
+            if (_gba) _gba->video.frameskip = 0; /* deadline-only pacing (no double-count) */
 
             if (_socketFd < 0 && _rewindMaxSlots > 0 && _rewindIntervalFrames > 0) {
                 if ((_rewindFrameTick++ % (uint32_t)_rewindIntervalFrames) == 0) {
@@ -1226,12 +1194,7 @@ static void* s_emu_thread_main(void* arg) {
                     }
                 }
             }
-            int batch = 1;
-            if (isMax) {
-                batch = 12;
-            } else if (turboOn && _turbo.multiplier >= 2 && _turbo.multiplier <= 16) {
-                batch = (int)_turbo.multiplier;
-            }
+            int batch = 1; /* speed comes from the loop deadline, not batching */
             for (int f = 0; f < batch; f++) {
                 if (f > 0) {
                     _core->setKeys(_core, atomic_load_explicit(&_touchKeys, memory_order_acquire) | atomic_load_explicit(&_controllerKeys, memory_order_acquire) | pulse);
