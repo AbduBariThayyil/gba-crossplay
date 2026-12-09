@@ -1,0 +1,280 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  MGBA_REF: '0.10.5'
+
+jobs:
+  linux:
+    name: Linux (build + tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libsdl2-dev libpng-dev zlib1g-dev libmgba-dev
+
+      - name: Build Linux client
+        run: make -C linux
+
+      - name: Run tests
+        run: make test
+
+      - name: Upload Linux binary
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: gba-crossplay-linux
+          path: linux/gba-crossplay
+          retention-days: 30
+
+  build-mgba-android:
+    name: Build mGBA (Android arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      cache-key: ${{ steps.key.outputs.key }}
+    steps:
+      - name: Compute cache key
+        id: key
+        run: echo "key=mgba-${MGBA_REF}-android-arm64-v1" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached mGBA Android build
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: vendor-build/android
+          key: ${{ steps.key.outputs.key }}
+
+      - name: Set up Android SDK + NDK
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: android-actions/setup-android@v3
+        with:
+          api-level: 34
+
+      - name: Install NDK r26d + CMake
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sdkmanager "ndk;26.3.11579264" "cmake;3.22.1"
+          echo "ANDROID_NDK=$ANDROID_SDK_ROOT/ndk/26.3.11579264" >> "$GITHUB_ENV"
+
+      - name: Checkout mGBA
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: mgba-emu/mgba
+          ref: ${{ env.MGBA_REF }}
+          path: mgba-src
+          submodules: recursive
+
+      - name: Build mGBA for Android arm64-v8a
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p vendor-build/android
+          cmake -S mgba-src -B mgba-android-build \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_STATIC=ON \
+            -DBUILD_SHARED=OFF \
+            -DBUILD_GBA=ON \
+            -DBUILD_GL=OFF \
+            -DBUILD_SDL=OFF \
+            -DUSE_FFMPEG=OFF \
+            -DUSE_SQLITE3=OFF \
+            -DUSE_LIBZIP=OFF \
+            -DUSE_LZMA=OFF \
+            -DUSE_PNG=OFF \
+            -DUSE_ZLIB=ON \
+            -DM_CORE_GB=OFF \
+            -DM_CORE_GBA=ON \
+            -DSKIP_LIBRARY=OFF
+          cmake --build mgba-android-build -j "$(nproc)"
+          find mgba-android-build -name 'libmgba.a' | head -1
+          cp "$(find mgba-android-build -name 'libmgba.a' | head -1)" vendor-build/android/libmgba.a
+          cp -r mgba-src/include vendor-build/android/include
+          ls -lh vendor-build/android/libmgba.a
+
+      - name: Save mGBA Android build to cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: vendor-build/android
+          key: ${{ steps.key.outputs.key }}
+
+  android:
+    name: Android APK
+    needs: build-mgba-android
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore mGBA Android build
+        uses: actions/cache/restore@v4
+        with:
+          path: vendor-build/android
+          key: ${{ needs.build-mgba-android.outputs.cache-key }}
+          fail-on-cache-miss: true
+
+      - name: Stage mGBA into the cpp tree
+        run: |
+          mkdir -p android/app/src/main/cpp/vendor/mgba/lib android/app/src/main/cpp/vendor/mgba/include
+          cp vendor-build/android/libmgba.a android/app/src/main/cpp/vendor/mgba/lib/libmgba.a
+          cp -r vendor-build/android/include/. android/app/src/main/cpp/vendor/mgba/include/
+          ls -lh android/app/src/main/cpp/vendor/mgba/lib/libmgba.a
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          api-level: 34
+
+      - name: Install NDK r26d + CMake
+        run: sdkmanager "ndk;26.3.11579264" "cmake;3.22.1"
+
+      - name: Generate Gradle wrapper (none committed)
+        run: |
+          gradle wrapper --gradle-version 8.7 --distribution-type bin -p android
+          ls -la android/gradlew android/gradle/wrapper/
+
+      - name: Build debug APK
+        run: |
+          cd android
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: gba-crossplay-android
+          path: android/app/build/outputs/apk/debug/*.apk
+          retention-days: 30
+
+  build-mgba-ios:
+    name: Build mGBA (iOS device)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    outputs:
+      cache-key: ${{ steps.key.outputs.key }}
+    steps:
+      - name: Compute cache key
+        id: key
+        run: echo "key=mgba-${MGBA_REF}-ios-v1" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached mGBA iOS build
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: vendor-build/ios
+          key: ${{ steps.key.outputs.key }}
+
+      - name: Checkout mGBA
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: mgba-emu/mgba
+          ref: ${{ env.MGBA_REF }}
+          path: mgba-src
+          submodules: recursive
+
+      - name: Build mGBA for iOS (arm64, device)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p vendor-build/ios
+          cmake -S mgba-src -B mgba-ios-build \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_STATIC=ON \
+            -DBUILD_SHARED=OFF \
+            -DBUILD_GBA=ON \
+            -DBUILD_GL=OFF \
+            -DBUILD_SDL=OFF \
+            -DUSE_FFMPEG=OFF \
+            -DUSE_SQLITE3=OFF \
+            -DUSE_LIBZIP=OFF \
+            -DUSE_LZMA=OFF \
+            -DUSE_PNG=OFF \
+            -DUSE_ZLIB=ON \
+            -DM_CORE_GB=OFF \
+            -DM_CORE_GBA=ON
+          cmake --build mgba-ios-build -j "$(sysctl -n hw.ncpu)"
+          find mgba-ios-build -name 'libmgba.a' | head -1
+          cp "$(find mgba-ios-build -name 'libmgba.a' | head -1)" vendor-build/ios/libmgba.a
+          cp -r mgba-src/include vendor-build/ios/include
+          ls -lh vendor-build/ios/libmgba.a
+
+      - name: Save mGBA iOS build to cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: vendor-build/ios
+          key: ${{ steps.key.outputs.key }}
+
+  ios:
+    name: iOS (compile-verify, unsigned)
+    needs: build-mgba-ios
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore mGBA iOS build
+        uses: actions/cache/restore@v4
+        with:
+          path: vendor-build/ios
+          key: ${{ needs.build-mgba-ios.outputs.cache-key }}
+          fail-on-cache-miss: true
+
+      - name: Stage mGBA into Vendor
+        run: |
+          mkdir -p ios/Vendor/mgba/lib ios/Vendor/mgba/include
+          cp vendor-build/ios/libmgba.a ios/Vendor/mgba/lib/libmgba.a
+          cp -r vendor-build/ios/include/. ios/Vendor/mgba/include/
+          ls -lh ios/Vendor/mgba/lib/libmgba.a
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.0.app || sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort | tail -1)"
+          xcodebuild -version
+
+      - name: Build for iOS (unsigned, compile verification)
+        run: |
+          xcodebuild \
+            -project ios/GBACrossplay.xcodeproj \
+            -target GBACrossplay \
+            -configuration Debug \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ios-build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            build
+
+      - name: Upload iOS build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-failed-log
+          path: ios-build/Logs/Build/*.xcactivitylog
+          retention-days: 7
+          if-no-files-found: ignore
