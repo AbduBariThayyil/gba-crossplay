@@ -58,16 +58,11 @@ jobs:
           path: vendor-build/android
           key: ${{ steps.key.outputs.key }}
 
-      - name: Set up Android SDK + NDK
-        if: steps.cache.outputs.cache-hit != 'true'
-        uses: android-actions/setup-android@v3
-        with:
-          api-level: 34
-
-      - name: Install NDK r26d + CMake
+      - name: Install Android SDK packages + NDK r26d + CMake
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          sdkmanager "ndk;26.3.11579264" "cmake;3.22.1"
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264" "cmake;3.22.1"
           echo "ANDROID_NDK=$ANDROID_SDK_ROOT/ndk/26.3.11579264" >> "$GITHUB_ENV"
 
       - name: Checkout mGBA
@@ -87,6 +82,7 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_STATIC=ON \
             -DBUILD_SHARED=OFF \
@@ -143,13 +139,13 @@ jobs:
           distribution: 'temurin'
           java-version: 17
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          api-level: 34
+      - name: Install Android SDK packages + NDK r26d + CMake
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264" "cmake;3.22.1"
 
-      - name: Install NDK r26d + CMake
-        run: sdkmanager "ndk;26.3.11579264" "cmake;3.22.1"
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Generate Gradle wrapper (none committed)
         run: |
@@ -203,6 +199,7 @@ jobs:
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_STATIC=ON \
             -DBUILD_SHARED=OFF \
