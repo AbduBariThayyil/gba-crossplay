@@ -13,10 +13,6 @@ permissions:
 env:
   MGBA_REF: '0.10.5'
 
-concurrency:
-  group: ci-ios-verification
-  cancel-in-progress: false
-
 jobs:
   linux:
     name: Linux (build + tests)
@@ -246,9 +242,6 @@ jobs:
     needs: build-mgba-ios
     runs-on: macos-latest
     timeout-minutes: 30
-    concurrency:
-      group: ci-ios-verification
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
 
