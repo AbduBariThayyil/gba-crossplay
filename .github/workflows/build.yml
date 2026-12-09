@@ -13,11 +13,11 @@ permissions:
 env:
   MGBA_REF: '0.10.5'
 
-jobs:
-  concurrency:
-    group: ci-ios-verification
-    cancel-in-progress: false
+concurrency:
+  group: ci-ios-verification
+  cancel-in-progress: false
 
+jobs:
   linux:
     name: Linux (build + tests)
     runs-on: ubuntu-latest
