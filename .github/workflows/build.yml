@@ -101,7 +101,7 @@ jobs:
             -DUSE_ZLIB=ON \
             -DM_CORE_GB=OFF \
             -DM_CORE_GBA=ON \
-            -DUSE_EDITLINE=OFF \
+            -DUSE_DEBUGGERS=OFF \
             -DSKIP_LIBRARY=OFF
           cmake --build mgba-android-build -j "$(nproc)"
           find mgba-android-build -name 'libmgba.a' | head -1
@@ -223,7 +223,7 @@ jobs:
             -DUSE_ZLIB=ON \
             -DM_CORE_GB=OFF \
             -DM_CORE_GBA=ON \
-            -DUSE_EDITLINE=OFF
+            -DUSE_DEBUGGERS=OFF
           cmake --build mgba-ios-build -j "$(sysctl -n hw.ncpu)"
           find mgba-ios-build -name 'libmgba.a' | head -1
           cp "$(find mgba-ios-build -name 'libmgba.a' | head -1)" vendor-build/ios/libmgba.a
