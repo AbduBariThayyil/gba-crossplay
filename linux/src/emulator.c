@@ -614,29 +614,36 @@ static uint16_t sio_write_register(struct GBASIODriver* driver, uint32_t address
                 emu->gba->memory.io[REG_SIOMULTI1 >> 1] = 0xFFFF;
                 emu->gba->memory.io[REG_SIOMULTI2 >> 1] = 0xFFFF;
                 emu->gba->memory.io[REG_SIOMULTI3 >> 1] = 0xFFFF;
-                if (emu->peer_in_sio) {
-                    emu->sio_waiting_transfer_id = ++emu->transfer_counter;
-                    emu->sio_reply_ready = false;
-                    emu->sio_reply_data = 0xFFFF;
-                    emu->sio_wait_deadline_us = monotonic_us() + GBA_SIO_REPLY_DEADLINE_US;
-                    /* Every started transfer goes on the wire - link handshake
-                     * protocols legitimately repeat the same word back-to-back,
-                     * so no word-dedup here (dropping one desyncs both games). */
-                    GBAPacketSIOMulti pkt;
-                    memset(&pkt, 0, sizeof(pkt));
-                    pkt.transfer_id = emu->sio_waiting_transfer_id;
-                    pkt.data[0] = emu->local_send_data;
-                    pkt.siocnt = value;
-                    pkt.frame_id = emu->frame_id;
-                    if (gba_link_send_packet(emu->socket_fd, PKT_SIO_MULTI, 0, &pkt, sizeof(pkt)) < 0) {
-                        gba_emulator_disconnect_network(emu);
-                        return (value & ~0x0080) | 0x0040;
-                    }
-                } else {
-                    emu->sio_waiting_transfer_id = 0;
-                    emu->sio_reply_ready = false;
+                /* ALWAYS put a started transfer on the wire while connected.
+                 * Gating the send on peer_in_sio deadlocked the "Waiting for
+                 * other players" handshake: peer_in_sio is the Host's lagging
+                 * belief about the Guest's SIO state (established via ACK, or
+                 * never, if the game's RCNT/SIOCNT writes don't match the
+                 * local_in_sio heuristic). The handshake game starts transfers
+                 * before that belief is confirmed, so a gated Host never sent
+                 * and the Guest's BUSY waited forever. The WAIT is still gated
+                 * on peer_in_sio below, so a truly idle/unanswered peer still
+                 * completes with 0xFFFF after the transfer timer (zero-freeze
+                 * preserved); the Guest completes off the live siocnt mode
+                 * bits, so it answers even while peer_in_sio is still false. */
+                emu->sio_waiting_transfer_id = ++emu->transfer_counter;
+                emu->sio_reply_ready = false;
+                emu->sio_reply_data = 0xFFFF;
+                emu->sio_wait_deadline_us = monotonic_us() + GBA_SIO_REPLY_DEADLINE_US;
+                /* Every started transfer goes on the wire - link handshake
+                 * protocols legitimately repeat the same word back-to-back,
+                 * so no word-dedup here (dropping one desyncs both games). */
+                GBAPacketSIOMulti pkt;
+                memset(&pkt, 0, sizeof(pkt));
+                pkt.transfer_id = emu->sio_waiting_transfer_id;
+                pkt.data[0] = emu->local_send_data;
+                pkt.siocnt = value;
+                pkt.frame_id = emu->frame_id;
+                if (gba_link_send_packet(emu->socket_fd, PKT_SIO_MULTI, 0, &pkt, sizeof(pkt)) < 0) {
+                    gba_emulator_disconnect_network(emu);
+                    return (value & ~0x0080) | 0x0040;
                 }
-                int attached = emu->peer_in_sio ? 1 : 0;
+                int attached = emu->peer_ready ? 1 : 0;
                 int cycles = GBASIOCyclesPerTransfer[value & 3][attached];
                 if (cycles <= 0) cycles = 12000;
                 if (mTimingIsScheduled(&emu->gba->timing, &emu->sio_event)) {

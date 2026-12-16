@@ -313,6 +313,56 @@ int main() {
     assert(host_gba->memory.io[REG_SIOMULTI0 >> 1] == 0x1111 && "SIOMULTI0 must carry the word latched at transfer start, not a later write");
     assert(host_gba->memory.io[REG_SIOMULTI1 >> 1] == 0x8888 && "SIOMULTI1 must carry the Guest reply word");
 
+    /* Regression (the "Waiting for other players" hang): the Host must put a
+     * started transfer on the wire even BEFORE it has learned the Guest is in
+     * SIO (peer_in_sio still false). Gating the send on peer_in_sio deadlocked
+     * the handshake - the Guest's BUSY waited forever for a packet the gated
+     * Host never sent. Here the Guest enters SIO and starts a transfer, but
+     * the Host never processes the Guest's ACK first, so peer_in_sio is false
+     * when the Host starts. The fix must still send; the Guest must complete. */
+    printf("[TEST] Testing Host sends before peer_in_sio confirmed (no handshake deadlock)...\n");
+    {
+        int dk_sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, dk_sv) == 0);
+        GBAEmulator* dk_host = gba_emulator_create(rom_path, 0, dk_sv[0]);
+        GBAEmulator* dk_guest = gba_emulator_create(rom_path, 1, dk_sv[1]);
+        assert(dk_host != NULL && dk_guest != NULL);
+        gba_emulator_set_network(dk_host, dk_sv[0], 0);
+        gba_emulator_set_network(dk_guest, dk_sv[1], 1);
+        struct GBA* dh = (struct GBA*)gba_emulator_get_gba(dk_host);
+        struct GBA* dg = (struct GBA*)gba_emulator_get_gba(dk_guest);
+        assert(dh != NULL && dg != NULL);
+        /* Network handshake done (peer_ready), but the Host has NOT yet seen a
+         * Guest-in-SIO ACK, so its peer_in_sio is still false. */
+        gba_emulator_step_frame(dk_host);       /* Host <- HANDSHAKE, sends WELCOME */
+        gba_emulator_process_network(dk_guest); /* Guest <- WELCOME (peer_ready) */
+        gba_emulator_process_network(dk_host);  /* Host <- early ACK (local_in_sio=false) */
+        /* Guest enters SIO multi and starts a transfer: BUSY set, waiting. */
+        GBASIOWriteRCNT(&dg->sio, 0x0000);
+        GBASIOWriteSIOCNT(&dg->sio, 0x2002);
+        dg->memory.io[REG_SIOMLT_SEND >> 1] = 0x4242;
+        GBASIOWriteSIOCNT(&dg->sio, 0x6082);
+        assert((dg->sio.siocnt & 0x0080) != 0 && "Guest BUSY set, waiting for Host word");
+        /* Host starts a transfer while peer_in_sio is still false. The old
+         * gated code would NOT send here -> permanent Guest deadlock. */
+        dh->memory.io[REG_SIOMLT_SEND >> 1] = 0x9999;
+        GBASIOWriteSIOCNT(&dh->sio, 0x6082);
+        /* Let the Guest receive the Host's packet; it must complete. */
+        for (int f = 0; f < 12 && (dg->sio.siocnt & 0x0080) != 0; f++) {
+            gba_emulator_process_network(dk_guest);
+            gba_emulator_step_frame(dk_host);
+            gba_emulator_step_frame(dk_guest);
+            usleep(1000);
+        }
+        assert((dg->sio.siocnt & 0x0080) == 0 && "Guest BUSY must clear: Host sent even though peer_in_sio was unconfirmed (handshake deadlock fixed)");
+        assert(dg->memory.io[REG_SIOMULTI0 >> 1] == 0x9999 && "Guest received the Host word despite peer_in_sio lag");
+        assert(dg->memory.io[REG_SIOMULTI1 >> 1] == 0x4242 && "Guest SIOMULTI1 carries the Guest send word");
+        gba_emulator_destroy(dk_host);
+        gba_emulator_destroy(dk_guest);
+        close(dk_sv[0]);
+        close(dk_sv[1]);
+    }
+
     /* Verify client cannot use QS/QL or multiplayer save/load (host only) */
     assert(!gba_emulator_save_state(emu_mp_client, 1) && "Client regular QS must fail");
     assert(!gba_emulator_load_state(emu_mp_client, 1) && "Client regular QL must fail");

@@ -1625,29 +1625,37 @@ static void* s_emu_thread_main(void* arg) {
                 _gba->memory.io[REG_SIOMULTI1 >> 1] = 0xFFFF;
                 _gba->memory.io[REG_SIOMULTI2 >> 1] = 0xFFFF;
                 _gba->memory.io[REG_SIOMULTI3 >> 1] = 0xFFFF;
-                if (_peerInSio) {
-                    _sioWaitingTransferId = ++_transferCounter;
-                    _sioReplyReady = false;
-                    _sioReplyData = 0xFFFF;
-                    _sioWaitDeadlineNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 100000000ull; /* 100 ms */
-                    /* Every started transfer goes on the wire - link handshake
-                     * protocols legitimately repeat the same word back-to-back,
-                     * so no word-dedup here (dropping one desyncs both games). */
-                    GBAPacketSIOMulti pkt;
-                    memset(&pkt, 0, sizeof(pkt));
-                    pkt.transfer_id = _sioWaitingTransferId;
-                    pkt.data[0] = _localSendData;
-                    pkt.siocnt = value;
-                    pkt.frame_id = _frameId;
-                    if ([self sendPacketType:PKT_SIO_MULTI payload:&pkt length:sizeof(pkt)] < 0) {
-                        [self disconnect];
-                        return (value & ~0x0080) | 0x0040;
-                    }
-                } else {
-                    _sioWaitingTransferId = 0;
-                    _sioReplyReady = false;
+                /* ALWAYS put a started transfer on the wire while connected.
+                 * Gating the send on peerInSio deadlocked the "Waiting for
+                 * other players" handshake: peerInSio is the Host's lagging
+                 * belief about the Guest's SIO state (established via ACK, or
+                 * never, if the game's RCNT/SIOCNT writes don't match the
+                 * localInSio heuristic). The handshake game starts transfers
+                 * before that belief is confirmed, so a gated Host never sent
+                 * and the Guest's BUSY waited forever. finishSIOTransfer still
+                 * only BLOCKS the wait while peerInSio is true, so a truly
+                 * idle/unanswered peer completes with 0xFFFF after the transfer
+                 * timer (zero-freeze preserved); the Guest completes off the
+                 * live siocnt mode bits, so it answers even while peerInSio
+                 * is still false. */
+                _sioWaitingTransferId = ++_transferCounter;
+                _sioReplyReady = false;
+                _sioReplyData = 0xFFFF;
+                _sioWaitDeadlineNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 100000000ull; /* 100 ms */
+                /* Every started transfer goes on the wire - link handshake
+                 * protocols legitimately repeat the same word back-to-back,
+                 * so no word-dedup here (dropping one desyncs both games). */
+                GBAPacketSIOMulti pkt;
+                memset(&pkt, 0, sizeof(pkt));
+                pkt.transfer_id = _sioWaitingTransferId;
+                pkt.data[0] = _localSendData;
+                pkt.siocnt = value;
+                pkt.frame_id = _frameId;
+                if ([self sendPacketType:PKT_SIO_MULTI payload:&pkt length:sizeof(pkt)] < 0) {
+                    [self disconnect];
+                    return (value & ~0x0080) | 0x0040;
                 }
-                int attached = _peerInSio ? 1 : 0;
+                int attached = _peerReady ? 1 : 0;
                 int cycles = GBASIOCyclesPerTransfer[value & 3][attached];
                 if (cycles <= 0) cycles = 12000;
                 if (mTimingIsScheduled(&_gba->timing, &_sioEvent)) {
