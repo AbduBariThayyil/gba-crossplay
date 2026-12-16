@@ -128,6 +128,7 @@ struct IOSAVStream {
 }
 - (void)processNetworkPackets;
 - (void)sendFrameHeartbeat;
+- (void)syncSIORegistersClearBusy:(BOOL)clearBusy;
 - (void)finishSIOTransferCyclesLate:(uint32_t)cyclesLate;
 - (void)pushAudioLeft:(int16_t)left right:(int16_t)right;
 - (uint16_t)handleSIOWriteAddress:(uint32_t)address value:(uint16_t)value;
