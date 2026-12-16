@@ -67,6 +67,7 @@ struct IOSAVStream {
 
     dispatch_queue_t _emuQueue;
     pthread_mutex_t _coreMutex;
+    pthread_mutex_t _sendMutex;
     pthread_t _emuThread;
     BOOL _emuThreadActive;
 
@@ -127,6 +128,7 @@ struct IOSAVStream {
     bool _pauseAckReceived;
 }
 - (void)processNetworkPackets;
+- (int)sendPacketType:(GBALinkPacketType)type payload:(const void*)payload length:(uint16_t)len;
 - (void)sendFrameHeartbeat;
 - (void)syncSIORegistersClearBusy:(BOOL)clearBusy;
 - (void)finishSIOTransferCyclesLate:(uint32_t)cyclesLate;
@@ -322,6 +324,7 @@ static void* s_beacon_worker(void* arg) {
         _persistentRewind = NO;
         _emuQueue = dispatch_queue_create("cc.daudau.gba.crossplay.emu", DISPATCH_QUEUE_SERIAL);
         pthread_mutex_init(&_coreMutex, NULL);
+        pthread_mutex_init(&_sendMutex, NULL);
         atomic_store(&_frontVideoIdx, 0);
 
         gba_turbo_init(&_turbo, 0, 3);
@@ -341,6 +344,7 @@ static void* s_beacon_worker(void* arg) {
     [self teardownCore];
     [self freeRewindRing];
     pthread_mutex_destroy(&_coreMutex);
+    pthread_mutex_destroy(&_sendMutex);
     if (_audioQueue) {
         AudioQueueStop(_audioQueue, true);
         AudioQueueDispose(_audioQueue, true);
@@ -698,12 +702,19 @@ static void* s_beacon_worker(void* arg) {
     strncpy(hs.game_title, [_gameTitle UTF8String], sizeof(hs.game_title) - 1);
     hs.requested_slot = 1;
     hs.protocol_version = 2;
-    gba_link_send_packet(_socketFd, PKT_HANDSHAKE, 1, &hs, sizeof(hs));
+    [self sendPacketType:PKT_HANDSHAKE payload:&hs length:sizeof(hs)];
 
     dispatch_async(dispatch_get_main_queue(), ^{
         [self.delegate emulatorDidConnectPeer:trimmed];
     });
     return YES;
+}
+
+- (int)sendPacketType:(GBALinkPacketType)type payload:(const void*)payload length:(uint16_t)len {
+    pthread_mutex_lock(&_sendMutex);
+    int rc = (_socketFd >= 0) ? gba_link_send_packet(_socketFd, type, _playerId, payload, len) : -1;
+    pthread_mutex_unlock(&_sendMutex);
+    return rc;
 }
 
 - (void)disconnect {
@@ -712,11 +723,13 @@ static void* s_beacon_worker(void* arg) {
         close(_listenFd);
         _listenFd = -1;
     }
+    pthread_mutex_lock(&_sendMutex);
     if (_socketFd >= 0) {
         gba_link_send_packet(_socketFd, PKT_DISCONNECT, _playerId, NULL, 0);
         close(_socketFd);
         _socketFd = -1;
     }
+    pthread_mutex_unlock(&_sendMutex);
     _playerId = 0;
     _transferCounter = 0;
     _frameId = 0;
@@ -790,7 +803,7 @@ static void* s_beacon_worker(void* arg) {
     BOOL wasPaused = _isPaused;
     _isPaused = YES;
     GBAPacketPauseSync pausePkt = { .is_paused = 1, .frame_id = _frameId };
-    gba_link_send_packet(_socketFd, PKT_PAUSE_SYNC, 0, &pausePkt, sizeof(pausePkt));
+    [self sendPacketType:PKT_PAUSE_SYNC payload:&pausePkt length:sizeof(pausePkt)];
     [self waitForPauseAckMs:120];
 
     BOOL ok = YES;
@@ -812,7 +825,7 @@ static void* s_beacon_worker(void* arg) {
         pkt.slot = (uint32_t)saveTarget;
         pkt.frame_id = _frameId;
         pkt.transfer_counter = _transferCounter;
-        gba_link_send_packet(_socketFd, ptype, 0, &pkt, sizeof(pkt));
+        [self sendPacketType:ptype payload:&pkt length:sizeof(pkt)];
         [self waitForStateAckMs:500];
     }
 
@@ -823,7 +836,7 @@ static void* s_beacon_worker(void* arg) {
     _isPaused = wasPaused;
     if (!wasPaused && _socketFd >= 0) {
         GBAPacketPauseSync resumePkt = { .is_paused = 0, .frame_id = _frameId };
-        gba_link_send_packet(_socketFd, PKT_PAUSE_SYNC, 0, &resumePkt, sizeof(resumePkt));
+        [self sendPacketType:PKT_PAUSE_SYNC payload:&resumePkt length:sizeof(resumePkt)];
     }
     return ok;
 }
@@ -944,7 +957,7 @@ static void* s_beacon_worker(void* arg) {
     /* Broadcast pause state to guest to prevent desync */
     if (_socketFd >= 0 && _playerId == 0) {
         GBAPacketPauseSync pkt = { .is_paused = paused ? 1 : 0, .frame_id = _frameId };
-        gba_link_send_packet(_socketFd, PKT_PAUSE_SYNC, _playerId, &pkt, sizeof(pkt));
+        [self sendPacketType:PKT_PAUSE_SYNC payload:&pkt length:sizeof(pkt)];
     }
 }
 
@@ -956,7 +969,7 @@ static void* s_beacon_worker(void* arg) {
             pkt.is_turbo = active ? 1 : 0;
             pkt.multiplier = _turbo.multiplier;
             pkt.sender_id = _playerId;
-            gba_link_send_packet(_socketFd, PKT_TURBO_STATE, _playerId, &pkt, sizeof(pkt));
+            [self sendPacketType:PKT_TURBO_STATE payload:&pkt length:sizeof(pkt)];
         }
     }
 }
@@ -1221,7 +1234,7 @@ static void* s_emu_thread_main(void* arg) {
         fs.multiplier = _turbo.multiplier;
         fs.is_paused = _isPaused ? 1 : 0;
         fs.flags = _localInSio ? 1 : 0;
-        gba_link_send_packet(_socketFd, PKT_FRAME_SYNC, 0, &fs, sizeof(fs));
+        [self sendPacketType:PKT_FRAME_SYNC payload:&fs length:sizeof(fs)];
     } else {
         GBAPacketFrameAck ack;
         memset(&ack, 0, sizeof(ack));
@@ -1229,7 +1242,7 @@ static void* s_emu_thread_main(void* arg) {
         ack.local_send_data = _gba ? _gba->memory.io[REG_SIOMLT_SEND >> 1] : _localSendData;
         ack.siocnt = _gba ? _gba->sio.siocnt : 0;
         ack.ready = (uint8_t)(1 | (_localInSio ? 2 : 0));
-        gba_link_send_packet(_socketFd, PKT_FRAME_ACK, _playerId, &ack, sizeof(ack));
+        [self sendPacketType:PKT_FRAME_ACK payload:&ack length:sizeof(ack)];
     }
 }
 
@@ -1259,7 +1272,7 @@ static void* s_emu_thread_main(void* arg) {
                     | (_localInSio ? 4 : 0);
             w.host_frame = _frameId;
             strncpy(w.host_name, [_gameTitle UTF8String], sizeof(w.host_name) - 1);
-            gba_link_send_packet(_socketFd, PKT_WELCOME, 0, &w, sizeof(w));
+            [self sendPacketType:PKT_WELCOME payload:&w length:sizeof(w)];
         }
         return true;
     } else if (hdr->type == PKT_WELCOME) {
@@ -1304,7 +1317,7 @@ static void* s_emu_thread_main(void* arg) {
     } else if (hdr->type == PKT_PING) {
         GBAPacketPingPong ping;
         if (gba_link_recv_payload(_socketFd, hdr, &ping, sizeof(ping)) > 0) {
-            gba_link_send_packet(_socketFd, PKT_PONG, _playerId, &ping, sizeof(ping));
+            [self sendPacketType:PKT_PONG payload:&ping length:sizeof(ping)];
         }
         return true;
     } else if (hdr->type == PKT_SIO_MULTI) {
@@ -1338,7 +1351,7 @@ static void* s_emu_thread_main(void* arg) {
                 reply.data[0] = pkt.data[0];
                 reply.data[_playerId] = inMulti ? guestSend : 0xFFFF;
                 reply.frame_id = _frameId;
-                gba_link_send_packet(_socketFd, PKT_SIO_MULTI, _playerId, &reply, sizeof(reply));
+                [self sendPacketType:PKT_SIO_MULTI payload:&reply length:sizeof(reply)];
 
                 if (inMulti && _gba) {
                     _gba->memory.io[REG_SIOMULTI0 >> 1] = pkt.data[0];
@@ -1403,7 +1416,7 @@ static void* s_emu_thread_main(void* arg) {
                     }
                 }
                 GBAPacketStateAck ack = { .frame_id = pkt.frame_id, .kind = 0, .ok = saved ? 1 : 0, .pad = 0 };
-                gba_link_send_packet(_socketFd, PKT_STATE_ACK, _playerId, &ack, sizeof(ack));
+                [self sendPacketType:PKT_STATE_ACK payload:&ack length:sizeof(ack)];
             }
         }
         return true;
@@ -1443,7 +1456,7 @@ static void* s_emu_thread_main(void* arg) {
                     _core->runFrame(_core);
                 }
                 GBAPacketStateAck ack = { .frame_id = pkt.frame_id, .kind = 1, .ok = loaded ? 1 : 0, .pad = 0 };
-                gba_link_send_packet(_socketFd, PKT_STATE_ACK, _playerId, &ack, sizeof(ack));
+                [self sendPacketType:PKT_STATE_ACK payload:&ack length:sizeof(ack)];
             }
         }
         return true;
@@ -1471,7 +1484,7 @@ static void* s_emu_thread_main(void* arg) {
                 _isPaused = pkt.is_paused ? YES : NO;
                 _remoteFrameId = pkt.frame_id;
                 GBAPacketPauseAck pack = { .frame_id = _frameId, .is_paused = pkt.is_paused };
-                gba_link_send_packet(_socketFd, PKT_PAUSE_ACK, _playerId, &pack, sizeof(pack));
+                [self sendPacketType:PKT_PAUSE_ACK payload:&pack length:sizeof(pack)];
             }
         }
         return true;
@@ -1526,7 +1539,7 @@ static void* s_emu_thread_main(void* arg) {
     _gba->memory.io[REG_SIOMULTI3 >> 1] = 0xFFFF;
 
     uint16_t cnt = (_sioPendingSiocnt & ~0x00FC) | 0x0008;
-    if (_socketFd < 0 || !_peerInSio || (_sioWaitingTransferId != 0 && !_sioReplyReady)) {
+    if (_socketFd < 0) {
         cnt |= 0x0040;
     }
     _gba->sio.siocnt = cnt;
@@ -1564,7 +1577,7 @@ static void* s_emu_thread_main(void* arg) {
                     pkt.data[0] = _localSendData;
                     pkt.siocnt = value;
                     pkt.frame_id = _frameId;
-                    if (gba_link_send_packet(_socketFd, PKT_SIO_MULTI, 0, &pkt, sizeof(pkt)) < 0) {
+                    if ([self sendPacketType:PKT_SIO_MULTI payload:&pkt length:sizeof(pkt)] < 0) {
                         [self disconnect];
                         return (value & ~0x0080) | 0x0040;
                     }

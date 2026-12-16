@@ -73,7 +73,7 @@ static int recv_all_nb_safe(int fd, void* data, size_t total_bytes, bool allow_i
                     return GBA_LINK_RECV_WOULDBLOCK;
                 }
                 struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-                if (poll(&pfd, 1, 200) > 0 && (pfd.revents & POLLIN)) {
+                if (poll(&pfd, 1, 1000) > 0 && (pfd.revents & POLLIN)) {
                     continue;
                 }
                 return -1;

@@ -191,6 +191,7 @@ int main() {
     gba_emulator_step_frame(emu);
     assert(host_gba->memory.io[REG_SIOMULTI0 >> 1] == 0x1111);
     assert(host_gba->memory.io[REG_SIOMULTI1 >> 1] == 0xFFFF);
+    assert((host_gba->sio.siocnt & 0x0040) == 0 && "Connected peer idle must NOT raise GBA Error bit 0x40");
 
     /* Guest enters SIO_MULTI and notifies Host; pump Guest concurrently during transfer */
     atomic_store(&pump_ctx.stop, false);

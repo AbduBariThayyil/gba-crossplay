@@ -496,7 +496,7 @@ static void sio_finish_transfer_cb(struct mTiming* timing, void* context, uint32
     emu->gba->memory.io[REG_SIOMULTI3 >> 1] = 0xFFFF;
 
     uint16_t cnt = (emu->sio_pending_siocnt & ~0x00FC) | 0x0008;
-    if (emu->socket_fd < 0 || !emu->peer_in_sio || (emu->sio_waiting_transfer_id != 0 && !emu->sio_reply_ready)) {
+    if (emu->socket_fd < 0) {
         cnt |= 0x0040;
     }
     emu->gba->sio.siocnt = cnt;
