@@ -121,6 +121,7 @@ struct IOSAVStream {
     uint16_t _sioPendingSiocnt;
     uint16_t _sioReplyData;
     bool _sioReplyReady;
+    bool _sioSendWritten;
     int _sioConsecutiveTimeouts;
 
     bool _stateAckReceived;
@@ -1345,15 +1346,12 @@ static void* s_emu_thread_main(void* arg) {
                 }
                 uint16_t guestSend = _gba ? _gba->memory.io[REG_SIOMLT_SEND >> 1] : _localSendData;
                 _transferCounter = pkt.transfer_id;
-                GBAPacketSIOMulti reply;
-                memset(&reply, 0, sizeof(reply));
-                reply.transfer_id = pkt.transfer_id;
-                reply.data[0] = pkt.data[0];
-                reply.data[_playerId] = inMulti ? guestSend : 0xFFFF;
-                reply.frame_id = _frameId;
-                [self sendPacketType:PKT_SIO_MULTI payload:&reply length:sizeof(reply)];
 
                 if (inMulti && _gba) {
+                    /* Deliver the Host word to the Guest game first, then run a
+                     * short CPU slice so its SIO handler computes the next
+                     * SIOMLT_SEND before we reply (Hosts send multi-word bursts
+                     * inside a single frame; replying early repeats stale words). */
                     _gba->memory.io[REG_SIOMULTI0 >> 1] = pkt.data[0];
                     _gba->memory.io[REG_SIOMULTI1 >> 1] = guestSend;
                     _gba->memory.io[REG_SIOMULTI2 >> 1] = 0xFFFF;
@@ -1363,7 +1361,22 @@ static void* s_emu_thread_main(void* arg) {
                     if (prevCnt & 0x4000) {
                         GBARaiseIRQ(_gba, GBA_IRQ_SIO, 0);
                     }
+                    _sioSendWritten = false;
+                    int32_t budget = 0;
+                    while (!_sioSendWritten && budget < 30000 && _socketFd >= 0) {
+                        uint64_t cyc0 = _gba->timing.globalCycles;
+                        _core->step(_core);
+                        budget += (int32_t)(_gba->timing.globalCycles - cyc0);
+                    }
                 }
+
+                GBAPacketSIOMulti reply;
+                memset(&reply, 0, sizeof(reply));
+                reply.transfer_id = pkt.transfer_id;
+                reply.data[0] = pkt.data[0];
+                reply.data[_playerId] = inMulti ? guestSend : 0xFFFF;
+                reply.frame_id = _frameId;
+                [self sendPacketType:PKT_SIO_MULTI payload:&reply length:sizeof(reply)];
             }
         }
         return true;
@@ -1522,7 +1535,7 @@ static void* s_emu_thread_main(void* arg) {
     if (_socketFd >= 0 && _sioWaitingTransferId != 0) {
         [self processNetworkPackets];
         if (!_sioReplyReady && _peerInSio && _sioConsecutiveTimeouts < 3) {
-            for (int w = 0; w < 24 && !_sioReplyReady && _socketFd >= 0; w++) {
+            for (int w = 0; w < 40 && !_sioReplyReady && _socketFd >= 0; w++) {
                 struct pollfd pfd = { .fd = _socketFd, .events = POLLIN, .revents = 0 };
                 if (poll(&pfd, 1, 1) > 0) {
                     [self processNetworkPackets];
@@ -1558,6 +1571,7 @@ static void* s_emu_thread_main(void* arg) {
 
     if (address == REG_SIOMLT_SEND) {
         _localSendData = value;
+        _sioSendWritten = true;
         _gba->memory.io[REG_SIOMLT_SEND >> 1] = value;
         return value;
     }
@@ -1565,6 +1579,9 @@ static void* s_emu_thread_main(void* arg) {
     if (address == REG_SIOCNT) {
         if (value & 0x80) {
             _localSendData = _gba->memory.io[REG_SIOMLT_SEND >> 1];
+            if (_socketFd >= 0) {
+                _localInSio = ((value & 0x3000) == 0x2000) && ((_gba->sio.rcnt & 0xC000) != 0x8000);
+            }
             if (_socketFd >= 0 && _playerId == 0) {
                 _sioPendingSiocnt = (value & ~0x007C) | 0x0088;
                 if (_peerInSio) {
@@ -1593,7 +1610,11 @@ static void* s_emu_thread_main(void* arg) {
                 mTimingSchedule(&_gba->timing, &_sioEvent, cycles);
                 return _sioPendingSiocnt;
             } else if (_socketFd >= 0 && _playerId != 0) {
-                return (value & ~0x00BC) | ((_playerId & 0x03) << 4) | 0x000C;
+                /* Slave: keep BUSY set until the Host's transfer packet arrives. */
+                value = (value & ~0x00BC) | ((_playerId & 0x03) << 4) | 0x008C;
+                _gba->sio.siocnt = value;
+                _gba->memory.io[REG_SIOCNT >> 1] = value;
+                return value;
             } else {
                 return (value & ~0x0080) | 0x0040;
             }
@@ -1650,23 +1671,15 @@ static void* s_emu_thread_main(void* arg) {
     if (_core && !_isPaused) {
         if (_socketFd >= 0 && _peerReady) {
             uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            if (_playerId == 0) {
-                int32_t maxLead = (_localInSio || _peerInSio) ? 2 : 6;
-                if ((int32_t)(_frameId - _remoteFrameId) > maxLead) {
-                    if ((nowNs - _lastHeartbeatNs) >= 20000000ULL) {
-                        [self sendFrameHeartbeat];
-                        _lastHeartbeatNs = nowNs;
-                    }
-                    return;
+            /* Symmetric lockstep window (same as Linux): allow a few frames of
+             * lead on both sides so frame pacing does not depend on Wi-Fi RTT. */
+            int32_t maxLead = (_localInSio || _peerInSio) ? 2 : 6;
+            if ((int32_t)(_frameId - _remoteFrameId) > maxLead) {
+                if ((nowNs - _lastHeartbeatNs) >= 20000000ULL) {
+                    [self sendFrameHeartbeat];
+                    _lastHeartbeatNs = nowNs;
                 }
-            } else {
-                if ((int32_t)(_frameId - _remoteFrameId) >= 1) {
-                    if ((nowNs - _lastHeartbeatNs) >= 25000000ULL) {
-                        [self sendFrameHeartbeat];
-                        _lastHeartbeatNs = nowNs;
-                    }
-                    return;
-                }
+                return;
             }
         }
 

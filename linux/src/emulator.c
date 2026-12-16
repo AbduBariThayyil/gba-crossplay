@@ -79,6 +79,7 @@ struct GBAEmulator {
     uint16_t sio_pending_siocnt;
     uint16_t sio_reply_data;
     bool sio_reply_ready;
+    bool sio_send_written;
     int sio_consecutive_timeouts;
 
     bool state_ack_received;
@@ -252,15 +253,13 @@ static bool handle_incoming_packet(GBAEmulator* emu, const GBALinkHeader* hdr, b
                 }
                 uint16_t guest_send = emu->gba ? emu->gba->memory.io[REG_SIOMLT_SEND >> 1] : emu->local_send_data;
                 emu->transfer_counter = multi_pkt.transfer_id;
-                GBAPacketSIOMulti reply;
-                memset(&reply, 0, sizeof(reply));
-                reply.transfer_id = multi_pkt.transfer_id;
-                reply.data[0] = multi_pkt.data[0];
-                reply.data[emu->player_id] = in_multi ? guest_send : 0xFFFF;
-                reply.frame_id = emu->frame_id;
-                gba_link_send_packet(emu->socket_fd, PKT_SIO_MULTI, emu->player_id, &reply, sizeof(reply));
 
                 if (in_multi && emu->gba) {
+                    /* Deliver the Host's word to the Guest game first, then run
+                     * a short CPU slice so the game's SIO handler computes its
+                     * next SIOMLT_SEND before we reply. The Host's next transfer
+                     * then gets the fresh word instead of a stale duplicate
+                     * (Hosts send multi-word bursts inside one frame). */
                     emu->gba->memory.io[REG_SIOMULTI0 >> 1] = multi_pkt.data[0];
                     emu->gba->memory.io[REG_SIOMULTI1 >> 1] = guest_send;
                     emu->gba->memory.io[REG_SIOMULTI2 >> 1] = 0xFFFF;
@@ -270,7 +269,22 @@ static bool handle_incoming_packet(GBAEmulator* emu, const GBALinkHeader* hdr, b
                     if (prev_cnt & 0x4000) {
                         GBARaiseIRQ(emu->gba, GBA_IRQ_SIO, 0);
                     }
+                    emu->sio_send_written = false;
+                    int32_t budget = 0;
+                    while (!emu->sio_send_written && budget < 30000 && emu->socket_fd >= 0) {
+                        uint64_t cyc0 = emu->gba->timing.globalCycles;
+                        emu->core->step(emu->core);
+                        budget += (int32_t)(emu->gba->timing.globalCycles - cyc0);
+                    }
                 }
+
+                GBAPacketSIOMulti reply;
+                memset(&reply, 0, sizeof(reply));
+                reply.transfer_id = multi_pkt.transfer_id;
+                reply.data[0] = multi_pkt.data[0];
+                reply.data[emu->player_id] = in_multi ? guest_send : 0xFFFF;
+                reply.frame_id = emu->frame_id;
+                gba_link_send_packet(emu->socket_fd, PKT_SIO_MULTI, emu->player_id, &reply, sizeof(reply));
             }
         }
         return true;
@@ -476,7 +490,7 @@ static void sio_finish_transfer_cb(struct mTiming* timing, void* context, uint32
     if (emu->socket_fd >= 0 && emu->sio_waiting_transfer_id != 0) {
         gba_emulator_process_network(emu);
         if (!emu->sio_reply_ready && emu->peer_in_sio && emu->sio_consecutive_timeouts < 3) {
-            for (int w = 0; w < 24 && !emu->sio_reply_ready && emu->socket_fd >= 0; w++) {
+            for (int w = 0; w < 40 && !emu->sio_reply_ready && emu->socket_fd >= 0; w++) {
                 struct pollfd pfd = { .fd = emu->socket_fd, .events = POLLIN, .revents = 0 };
                 if (poll(&pfd, 1, 1) > 0) {
                     gba_emulator_process_network(emu);
@@ -546,6 +560,7 @@ static uint16_t sio_write_register(struct GBASIODriver* driver, uint32_t address
 
     if (address == REG_SIOMLT_SEND) {
         emu->local_send_data = value;
+        emu->sio_send_written = true;
         emu->gba->memory.io[REG_SIOMLT_SEND >> 1] = value;
         return value;
     }
@@ -553,6 +568,9 @@ static uint16_t sio_write_register(struct GBASIODriver* driver, uint32_t address
     if (address == REG_SIOCNT) {
         if (value & 0x80) {
             emu->local_send_data = emu->gba->memory.io[REG_SIOMLT_SEND >> 1];
+            if (emu->socket_fd >= 0) {
+                emu->local_in_sio = ((value & 0x3000) == 0x2000) && ((emu->gba->sio.rcnt & 0xC000) != 0x8000);
+            }
             if (emu->socket_fd >= 0 && emu->player_id == 0) {
                 emu->sio_pending_siocnt = (value & ~0x007C) | 0x0088;
                 if (emu->peer_in_sio) {
@@ -581,7 +599,13 @@ static uint16_t sio_write_register(struct GBASIODriver* driver, uint32_t address
                 mTimingSchedule(&emu->gba->timing, &emu->sio_event, cycles);
                 return emu->sio_pending_siocnt;
             } else if (emu->socket_fd >= 0 && emu->player_id != 0) {
-                value = (value & ~0x00BC) | ((emu->player_id & 0x03) << 4) | 0x000C;
+                /* Slave: only the Host starts a Multi-Play transfer. Keep BUSY
+                 * set until the Host's packet arrives (the SIO_MULTI handler
+                 * clears it and raises the SIO IRQ). Clearing BUSY here made
+                 * the game read stale SIOMULTI data immediately. */
+                value = (value & ~0x00BC) | ((emu->player_id & 0x03) << 4) | 0x008C;
+                emu->gba->sio.siocnt = value;
+                emu->gba->memory.io[REG_SIOCNT >> 1] = value;
                 return value;
             } else {
                 return (value & ~0x0080) | 0x0040;
@@ -1003,24 +1027,18 @@ void gba_emulator_step_frame(GBAEmulator* emu) {
 
     if (emu->socket_fd >= 0 && emu->peer_ready) {
         uint64_t now_us = monotonic_us();
-        if (emu->player_id == 0) {
-            /* Non-blocking lockstep window: yield step without freezing SDL UI if peer lags */
-            int32_t max_lead = (emu->local_in_sio || emu->peer_in_sio) ? 2 : 6;
-            if ((int32_t)(emu->frame_id - emu->remote_frame_id) > max_lead) {
-                if ((now_us - emu->last_heartbeat_us) >= 20000ULL) {
-                    send_frame_heartbeat(emu);
-                    emu->last_heartbeat_us = now_us;
-                }
-                return;
+        /* Symmetric non-blocking lockstep window: both sides may run a few
+         * frames ahead of the last frame reported by the peer. A small window
+         * keeps frame pacing independent of Wi-Fi round-trip phase (the Guest
+         * used to be capped at 1 frame, which forced ~30 fps on jitter).
+         * SIO handler still catches the Guest up to the Host's transfer frame. */
+        int32_t max_lead = (emu->local_in_sio || emu->peer_in_sio) ? 2 : 6;
+        if ((int32_t)(emu->frame_id - emu->remote_frame_id) > max_lead) {
+            if ((now_us - emu->last_heartbeat_us) >= 20000ULL) {
+                send_frame_heartbeat(emu);
+                emu->last_heartbeat_us = now_us;
             }
-        } else {
-            if ((int32_t)(emu->frame_id - emu->remote_frame_id) >= 1) {
-                if ((now_us - emu->last_heartbeat_us) >= 25000ULL) {
-                    send_frame_heartbeat(emu);
-                    emu->last_heartbeat_us = now_us;
-                }
-                return;
-            }
+            return;
         }
     }
 

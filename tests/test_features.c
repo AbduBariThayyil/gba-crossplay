@@ -218,6 +218,29 @@ int main() {
     assert(guest_gba->memory.io[REG_SIOMULTI0 >> 1] == 0xCAFE && "Guest SIOMULTI0 must match Host send");
     assert(guest_gba->memory.io[REG_SIOMULTI1 >> 1] == 0xBABE && "Guest SIOMULTI1 must match Guest live send");
 
+    /* Guest-side transfer must wait: BUSY stays set until Host's packet arrives */
+    printf("[TEST] Testing Guest SIO BUSY wait until Host transfer arrives...\n");
+    GBASIOWriteSIOCNT(&guest_gba->sio, 0x2002);
+    guest_gba->memory.io[REG_SIOMLT_SEND >> 1] = 0x1234;
+    GBASIOWriteSIOCNT(&guest_gba->sio, 0x6082);
+    assert((guest_gba->sio.siocnt & 0x0080) != 0 && "Guest BUSY must stay set until Host transfer arrives");
+    atomic_store(&pump_ctx.stop, false);
+    assert(pthread_create(&pump_tid, NULL, guest_pump_thread, &pump_ctx) == 0);
+    host_gba->memory.io[REG_SIOMLT_SEND >> 1] = 0x5678;
+    GBASIOWriteSIOCNT(&host_gba->sio, 0x6082);
+    for (int f = 0; f < 8; f++) {
+        gba_emulator_step_frame(emu);
+        if ((host_gba->sio.siocnt & 0x0080) == 0 && (guest_gba->sio.siocnt & 0x0080) == 0) break;
+        usleep(2000);
+    }
+    atomic_store(&pump_ctx.stop, true);
+    pthread_join(pump_tid, NULL);
+    assert((guest_gba->sio.siocnt & 0x0080) == 0 && "Guest BUSY must clear after Host transfer arrives");
+    assert(host_gba->memory.io[REG_SIOMULTI0 >> 1] == 0x5678 && "Host SIOMULTI0 must match new Host send");
+    assert(host_gba->memory.io[REG_SIOMULTI1 >> 1] == 0x1234 && "Host SIOMULTI1 must match new Guest send");
+    assert(guest_gba->memory.io[REG_SIOMULTI0 >> 1] == 0x5678 && "Guest SIOMULTI0 must match new Host send");
+    assert(guest_gba->memory.io[REG_SIOMULTI1 >> 1] == 0x1234 && "Guest SIOMULTI1 must match new Guest send");
+
     /* Verify client cannot use QS/QL or multiplayer save/load (host only) */
     assert(!gba_emulator_save_state(emu_mp_client, 1) && "Client regular QS must fail");
     assert(!gba_emulator_load_state(emu_mp_client, 1) && "Client regular QL must fail");
