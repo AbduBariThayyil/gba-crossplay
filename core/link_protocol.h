@@ -96,6 +96,7 @@ typedef struct {
     uint8_t  multiplier;
     uint8_t  is_paused;
     uint8_t  flags;      /* bit 0 = sio_multi active */
+    uint16_t local_send_data; /* Host's latest SIOMLT_SEND word */
 } GBAPacketFrameSync;
 
 typedef struct {

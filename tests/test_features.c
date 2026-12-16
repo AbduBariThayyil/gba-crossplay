@@ -177,42 +177,48 @@ int main() {
     atomic_store(&pump_ctx.stop, true);
     pthread_join(pump_tid, NULL);
 
-    /* Host & Guest enter SIO_MULTI and exchange 16-bit MultiSIO words via mTiming */
+    /* Host & Guest enter SIO_MULTI and exchange 16-bit MultiSIO words via mTiming.
+     * Both emulators are stepped alternately on this thread (single-threaded,
+     * deterministic): mTiming only advances inside runFrame, so the Guest must
+     * actually run frames for its SIO state machine to be exercised like in
+     * real usage. */
     printf("[TEST] Testing MultiSIO v2 hardware exchange & zero-freeze...\n");
     struct GBA* host_gba = (struct GBA*)gba_emulator_get_gba(emu);
     struct GBA* guest_gba = (struct GBA*)gba_emulator_get_gba(emu_mp_client);
     assert(host_gba != NULL && guest_gba != NULL);
 
-    /* Ensure zero freeze when Host transfers while Guest is NOT in SIO_MULTI */
+    /* Zero-freeze when Host transfers while Guest is NOT in SIO_MULTI: the
+     * Host must complete locally without waiting for a peer that never
+     * answers (peer_in_sio gating - regression: the SIO driver load used to
+     * flag local_in_sio at registration time, making both peers advertise
+     * SIO-readiness from connect onward). */
     GBASIOWriteRCNT(&host_gba->sio, 0x0000);
     GBASIOWriteSIOCNT(&host_gba->sio, 0x2002);
     host_gba->memory.io[REG_SIOMLT_SEND >> 1] = 0x1111;
     GBASIOWriteSIOCNT(&host_gba->sio, 0x6082);
     gba_emulator_step_frame(emu);
+    assert((host_gba->sio.siocnt & 0x0080) == 0 && "Host BUSY must clear without a peer in SIO_MULTI (no wait)");
     assert(host_gba->memory.io[REG_SIOMULTI0 >> 1] == 0x1111);
     assert(host_gba->memory.io[REG_SIOMULTI1 >> 1] == 0xFFFF);
     assert((host_gba->sio.siocnt & 0x0040) == 0 && "Connected peer idle must NOT raise GBA Error bit 0x40");
 
-    /* Guest enters SIO_MULTI and notifies Host; pump Guest concurrently during transfer */
-    atomic_store(&pump_ctx.stop, false);
-    assert(pthread_create(&pump_tid, NULL, guest_pump_thread, &pump_ctx) == 0);
+    /* Guest enters SIO_MULTI and notifies Host via its heartbeat ACK. */
     GBASIOWriteRCNT(&guest_gba->sio, 0x0000);
     GBASIOWriteSIOCNT(&guest_gba->sio, 0x2002);
     guest_gba->memory.io[REG_SIOMLT_SEND >> 1] = 0xBABE;
-    usleep(5000);
-    gba_emulator_process_network(emu);
+    gba_emulator_step_frame(emu_mp_client); /* Guest heartbeat -> PKT_FRAME_ACK */
+    gba_emulator_process_network(emu);      /* Host learns Guest is in SIO */
 
+    /* Host transfer while Guest idles in SIO_MULTI: Guest answers with its
+     * latched word without starting a transfer of its own. */
     host_gba->memory.io[REG_SIOMLT_SEND >> 1] = 0xCAFE;
     GBASIOWriteSIOCNT(&host_gba->sio, 0x6082);
-    /* Ensure Host waits only until Busy clears or max 5 frames */
-    for (int f = 0; f < 5; f++) {
+    for (int f = 0; f < 8; f++) {
         gba_emulator_step_frame(emu);
-        if ((host_gba->sio.siocnt & 0x0080) == 0 && host_gba->memory.io[REG_SIOMULTI0 >> 1] == 0xCAFE) break;
-        usleep(2000);
+        gba_emulator_step_frame(emu_mp_client);
+        if ((host_gba->sio.siocnt & 0x0080) == 0) break;
     }
-    atomic_store(&pump_ctx.stop, true);
-    pthread_join(pump_tid, NULL);
-
+    assert((host_gba->sio.siocnt & 0x0080) == 0 && "Host BUSY must clear after Guest reply");
     assert(host_gba->memory.io[REG_SIOMULTI0 >> 1] == 0xCAFE && "Host SIOMULTI0 must match Host send");
     assert(host_gba->memory.io[REG_SIOMULTI1 >> 1] == 0xBABE && "Host SIOMULTI1 must match Guest live send");
     assert(guest_gba->memory.io[REG_SIOMULTI0 >> 1] == 0xCAFE && "Guest SIOMULTI0 must match Host send");
@@ -224,22 +230,88 @@ int main() {
     guest_gba->memory.io[REG_SIOMLT_SEND >> 1] = 0x1234;
     GBASIOWriteSIOCNT(&guest_gba->sio, 0x6082);
     assert((guest_gba->sio.siocnt & 0x0080) != 0 && "Guest BUSY must stay set until Host transfer arrives");
-    atomic_store(&pump_ctx.stop, false);
-    assert(pthread_create(&pump_tid, NULL, guest_pump_thread, &pump_ctx) == 0);
+    gba_emulator_step_frame(emu); /* Host FRAME_SYNC keeps Guest lockstep ungated */
+    /* Regression: the Guest must NOT complete its transfer on a local timer
+     * while the Host word is in flight. Step Guest frames (mTiming advances
+     * only inside runFrame) and require BUSY to stay set with the receive
+     * registers untouched until the Host's packet actually arrives. */
+    for (int f = 0; f < 6; f++) {
+        gba_emulator_step_frame(emu_mp_client);
+    }
+    assert((guest_gba->sio.siocnt & 0x0080) != 0 && "Guest BUSY must stay set while Host word is in flight (no local-timer completion)");
+    assert(guest_gba->memory.io[REG_SIOMULTI0 >> 1] == 0xCAFE && "Guest SIOMULTI0 must stay untouched until the Host word arrives");
+
     host_gba->memory.io[REG_SIOMLT_SEND >> 1] = 0x5678;
     GBASIOWriteSIOCNT(&host_gba->sio, 0x6082);
-    for (int f = 0; f < 8; f++) {
+    for (int f = 0; f < 10; f++) {
         gba_emulator_step_frame(emu);
+        gba_emulator_step_frame(emu_mp_client);
         if ((host_gba->sio.siocnt & 0x0080) == 0 && (guest_gba->sio.siocnt & 0x0080) == 0) break;
-        usleep(2000);
     }
-    atomic_store(&pump_ctx.stop, true);
-    pthread_join(pump_tid, NULL);
     assert((guest_gba->sio.siocnt & 0x0080) == 0 && "Guest BUSY must clear after Host transfer arrives");
     assert(host_gba->memory.io[REG_SIOMULTI0 >> 1] == 0x5678 && "Host SIOMULTI0 must match new Host send");
     assert(host_gba->memory.io[REG_SIOMULTI1 >> 1] == 0x1234 && "Host SIOMULTI1 must match new Guest send");
     assert(guest_gba->memory.io[REG_SIOMULTI0 >> 1] == 0x5678 && "Guest SIOMULTI0 must match new Host send");
     assert(guest_gba->memory.io[REG_SIOMULTI1 >> 1] == 0x1234 && "Guest SIOMULTI1 must match new Guest send");
+
+    /* Regression: the Host must put EVERY started transfer on the wire, even
+     * when the same 16-bit word is sent twice back-to-back (link handshake
+     * protocols repeat words). Word-dedup used to silently drop the second
+     * transfer and hang the Guest's BUSY forever. */
+    printf("[TEST] Testing repeated identical Host word (no dedup)...\n");
+    guest_gba->memory.io[REG_SIOMLT_SEND >> 1] = 0x7777;
+    GBASIOWriteSIOCNT(&guest_gba->sio, 0x6082);
+    host_gba->memory.io[REG_SIOMLT_SEND >> 1] = 0xAAAA;
+    GBASIOWriteSIOCNT(&host_gba->sio, 0x6082);
+    for (int f = 0; f < 10; f++) {
+        gba_emulator_step_frame(emu);
+        gba_emulator_step_frame(emu_mp_client);
+        if ((host_gba->sio.siocnt & 0x0080) == 0 && (guest_gba->sio.siocnt & 0x0080) == 0) break;
+    }
+    assert((host_gba->sio.siocnt & 0x0080) == 0 && "Host BUSY must clear on transfer A");
+    assert((guest_gba->sio.siocnt & 0x0080) == 0 && "Guest BUSY must clear on transfer A");
+    assert(host_gba->memory.io[REG_SIOMULTI0 >> 1] == 0xAAAA && "Transfer A: Host SIOMULTI0 must match Host send");
+    assert(host_gba->memory.io[REG_SIOMULTI1 >> 1] == 0x7777 && "Transfer A: Host SIOMULTI1 must match Guest send");
+    assert(guest_gba->memory.io[REG_SIOMULTI0 >> 1] == 0xAAAA && "Transfer A: Guest SIOMULTI0 must match Host send");
+    assert(guest_gba->memory.io[REG_SIOMULTI1 >> 1] == 0x7777 && "Transfer A: Guest SIOMULTI1 must match Guest send");
+
+    /* Transfer B: Host repeats the SAME word 0xAAAA, Guest changes to 0x8888 */
+    guest_gba->memory.io[REG_SIOMLT_SEND >> 1] = 0x8888;
+    GBASIOWriteSIOCNT(&guest_gba->sio, 0x6082);
+    host_gba->memory.io[REG_SIOMLT_SEND >> 1] = 0xAAAA;
+    GBASIOWriteSIOCNT(&host_gba->sio, 0x6082);
+    for (int f = 0; f < 10; f++) {
+        gba_emulator_step_frame(emu);
+        gba_emulator_step_frame(emu_mp_client);
+        if ((host_gba->sio.siocnt & 0x0080) == 0 && (guest_gba->sio.siocnt & 0x0080) == 0) break;
+    }
+    assert((host_gba->sio.siocnt & 0x0080) == 0 && "Host BUSY must clear on repeated-word transfer B");
+    assert((guest_gba->sio.siocnt & 0x0080) == 0 && "Guest BUSY must clear on repeated-word transfer B");
+    assert(host_gba->memory.io[REG_SIOMULTI0 >> 1] == 0xAAAA && "Transfer B: Host SIOMULTI0 must match Host send");
+    assert(host_gba->memory.io[REG_SIOMULTI1 >> 1] == 0x8888 && "Transfer B: repeated Host word must still transfer (no dedup)");
+    assert(guest_gba->memory.io[REG_SIOMULTI0 >> 1] == 0xAAAA && "Transfer B: Guest SIOMULTI0 must match Host send");
+    assert(guest_gba->memory.io[REG_SIOMULTI1 >> 1] == 0x8888 && "Transfer B: Guest SIOMULTI1 must match Guest send");
+
+    /* Regression: SIOMLT_SEND is latched when the transfer starts. A word the
+     * game writes while BUSY must not leak into this transfer's SIOMULTI0
+     * (hardware + mGBA lockstep capture the word at transfer start). */
+    printf("[TEST] Testing Host send-word latch at transfer start...\n");
+    host_gba->memory.io[REG_SIOMLT_SEND >> 1] = 0x1111;
+    GBASIOWriteSIOCNT(&host_gba->sio, 0x6082);
+    /* Game writes the NEXT word while the transfer is still BUSY (through the
+     * driver path so the emulator's send latch sees it too). */
+    GBASIOWriteRegister(&host_gba->sio, REG_SIOMLT_SEND, 0x2222);
+    assert((host_gba->sio.siocnt & 0x0080) != 0 && "Host BUSY must stay set while awaiting Guest reply");
+    gba_emulator_step_frame(emu);           /* Host starts waiting (no reply yet) */
+    gba_emulator_step_frame(emu_mp_client); /* Guest answers with its latched 0x8888 */
+    for (int f = 0; f < 10; f++) {
+        gba_emulator_step_frame(emu);
+        if ((host_gba->sio.siocnt & 0x0080) == 0) break;
+        usleep(1000);
+    }
+    assert((host_gba->sio.siocnt & 0x0080) == 0 && "Host BUSY must clear after latched transfer completes");
+    assert(host_gba->memory.io[REG_SIOMULTI0 >> 1] == 0x1111 && "SIOMULTI0 must carry the word latched at transfer start, not a later write");
+    assert(host_gba->memory.io[REG_SIOMULTI1 >> 1] == 0x8888 && "SIOMULTI1 must carry the Guest reply word");
 
     /* Verify client cannot use QS/QL or multiplayer save/load (host only) */
     assert(!gba_emulator_save_state(emu_mp_client, 1) && "Client regular QS must fail");
