@@ -426,6 +426,9 @@ int main(int argc, char** argv) {
                 hud.net_mode = GBA_NET_CONNECTED;
                 hud.connected = true;
                 gba_emulator_set_network(emu, socket_fd, 0);
+                if (hud.menu_open) {
+                    gba_emulator_set_paused(emu, true);
+                }
                 gba_hud_show_toast(&hud, "[PEER CONNECTED - LINK ACTIVE!]", (SDL_Color){ 166, 227, 161, 255 }, 2500);
             }
         }
@@ -1071,8 +1074,9 @@ int main(int argc, char** argv) {
             }
         }
 
-        /* If Menu is Open: Pause Emulation and only Render Menu Frame */
+        /* If Menu is Open: Keep Network Active + Render Menu Frame */
         if (hud.menu_open) {
+            gba_emulator_process_network(emu);
             if (!headless && renderer && texture) {
                 int win_w, win_h;
                 SDL_GetWindowSize(window, &win_w, &win_h);

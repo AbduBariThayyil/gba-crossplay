@@ -2,6 +2,9 @@
 #include "../linux/include/audio.h"
 #include "../linux/include/hud.h"
 #include "../core/link_protocol.h"
+#include <mgba/internal/gba/gba.h>
+#include <mgba/internal/gba/io.h>
+#include <mgba/internal/gba/sio.h>
 
 #include <assert.h>
 #include <pthread.h>
@@ -173,6 +176,46 @@ int main() {
 
     atomic_store(&pump_ctx.stop, true);
     pthread_join(pump_tid, NULL);
+
+    /* Host & Guest enter SIO_MULTI and exchange 16-bit MultiSIO words via mTiming */
+    printf("[TEST] Testing MultiSIO v2 hardware exchange & zero-freeze...\n");
+    struct GBA* host_gba = (struct GBA*)gba_emulator_get_gba(emu);
+    struct GBA* guest_gba = (struct GBA*)gba_emulator_get_gba(emu_mp_client);
+    assert(host_gba != NULL && guest_gba != NULL);
+
+    /* Ensure zero freeze when Host transfers while Guest is NOT in SIO_MULTI */
+    GBASIOWriteRCNT(&host_gba->sio, 0x0000);
+    GBASIOWriteSIOCNT(&host_gba->sio, 0x2002);
+    host_gba->memory.io[REG_SIOMLT_SEND >> 1] = 0x1111;
+    GBASIOWriteSIOCNT(&host_gba->sio, 0x6082);
+    gba_emulator_step_frame(emu);
+    assert(host_gba->memory.io[REG_SIOMULTI0 >> 1] == 0x1111);
+    assert(host_gba->memory.io[REG_SIOMULTI1 >> 1] == 0xFFFF);
+
+    /* Guest enters SIO_MULTI and notifies Host; pump Guest concurrently during transfer */
+    atomic_store(&pump_ctx.stop, false);
+    assert(pthread_create(&pump_tid, NULL, guest_pump_thread, &pump_ctx) == 0);
+    GBASIOWriteRCNT(&guest_gba->sio, 0x0000);
+    GBASIOWriteSIOCNT(&guest_gba->sio, 0x2002);
+    guest_gba->memory.io[REG_SIOMLT_SEND >> 1] = 0xBABE;
+    usleep(5000);
+    gba_emulator_process_network(emu);
+
+    host_gba->memory.io[REG_SIOMLT_SEND >> 1] = 0xCAFE;
+    GBASIOWriteSIOCNT(&host_gba->sio, 0x6082);
+    /* Ensure Host waits only until Busy clears or max 5 frames */
+    for (int f = 0; f < 5; f++) {
+        gba_emulator_step_frame(emu);
+        if ((host_gba->sio.siocnt & 0x0080) == 0 && host_gba->memory.io[REG_SIOMULTI0 >> 1] == 0xCAFE) break;
+        usleep(2000);
+    }
+    atomic_store(&pump_ctx.stop, true);
+    pthread_join(pump_tid, NULL);
+
+    assert(host_gba->memory.io[REG_SIOMULTI0 >> 1] == 0xCAFE && "Host SIOMULTI0 must match Host send");
+    assert(host_gba->memory.io[REG_SIOMULTI1 >> 1] == 0xBABE && "Host SIOMULTI1 must match Guest live send");
+    assert(guest_gba->memory.io[REG_SIOMULTI0 >> 1] == 0xCAFE && "Guest SIOMULTI0 must match Host send");
+    assert(guest_gba->memory.io[REG_SIOMULTI1 >> 1] == 0xBABE && "Guest SIOMULTI1 must match Guest live send");
 
     /* Verify client cannot use QS/QL or multiplayer save/load (host only) */
     assert(!gba_emulator_save_state(emu_mp_client, 1) && "Client regular QS must fail");

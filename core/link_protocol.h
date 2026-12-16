@@ -56,7 +56,7 @@ typedef struct {
     uint8_t  assigned_id;
     uint8_t  total_players;
     uint8_t  turbo_multiplier; /* Default e.g. 2 or 3 */
-    uint8_t  flags;            /* bit 0 = turbo_active, bit 1 = is_paused */
+    uint8_t  flags;            /* bit 0 = turbo_active, bit 1 = is_paused, bit 2 = host_in_sio */
     char     host_name[32];
     uint32_t host_frame;
 } GBAPacketWelcome;
@@ -67,6 +67,7 @@ typedef struct {
     uint16_t data[GBA_MAX_PLAYERS]; /* 16-bit word per player */
     uint16_t siocnt;
     uint8_t  ready_mask;
+    uint32_t frame_id;              /* Host frame counter for frame-aligned transfer */
 } GBAPacketSIOMulti;
 
 /* PKT_SIO_NORMAL Payload (32-bit normal transfer) */
@@ -101,7 +102,7 @@ typedef struct {
     uint32_t frame_id;
     uint16_t local_send_data;
     uint16_t siocnt;
-    uint8_t  ready;
+    uint8_t  ready;      /* bit 0 = ready, bit 1 = guest_in_sio */
 } GBAPacketFrameAck;
 
 /* PKT_PAUSE_SYNC / PKT_PAUSE_ACK Payloads */

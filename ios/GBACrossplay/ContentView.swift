@@ -322,17 +322,13 @@ struct ContentView: View {
                     Label("Settings", systemImage: "gearshape.fill")
                 }
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "line.3.horizontal")
-                    Text("Menu")
-                }
-                .font(.caption.bold())
-                .foregroundColor(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(Color.black.opacity(0.55))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.25), lineWidth: 1))
-                .cornerRadius(12)
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 36, height: 32)
+                    .background(Color.black.opacity(0.55))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.25), lineWidth: 1))
+                    .cornerRadius(10)
             }
 
             if bridgeObserver.isConnected || bridgeObserver.isHosting {

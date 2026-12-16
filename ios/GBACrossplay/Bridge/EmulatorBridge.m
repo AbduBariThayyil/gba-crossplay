@@ -13,6 +13,7 @@
 #include <mgba/internal/gba/gba.h>
 #include <mgba/internal/gba/io.h>
 #include <mgba/internal/gba/sio.h>
+#include <mgba/core/timing.h>
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -110,11 +111,24 @@ struct IOSAVStream {
     /* Frame Lockstep & Synced State Barrier */
     uint32_t _frameId;
     uint32_t _remoteFrameId;
+    bool _peerReady;
+    bool _localInSio;
+    bool _peerInSio;
+    uint64_t _lastHeartbeatNs;
+    struct mTimingEvent _sioEvent;
+    uint32_t _sioWaitingTransferId;
+    uint16_t _sioPendingSiocnt;
+    uint16_t _sioReplyData;
+    bool _sioReplyReady;
+    int _sioConsecutiveTimeouts;
+
     bool _stateAckReceived;
     uint32_t _stateAckFrame;
     bool _pauseAckReceived;
 }
 - (void)processNetworkPackets;
+- (void)sendFrameHeartbeat;
+- (void)finishSIOTransferCyclesLate:(uint32_t)cyclesLate;
 - (void)pushAudioLeft:(int16_t)left right:(int16_t)right;
 - (uint16_t)handleSIOWriteAddress:(uint32_t)address value:(uint16_t)value;
 @end
@@ -169,6 +183,38 @@ static void s_av_post_audio(struct mAVStream* stream, int16_t left, int16_t righ
             b->_ringWrite = w + 1;
         }
     }
+}
+
+static void s_sio_finish_cb(struct mTiming* timing, void* context, uint32_t cyclesLate) {
+    (void)timing;
+    EmulatorBridge* bridge = (__bridge EmulatorBridge*)context;
+    if (bridge) {
+        [bridge finishSIOTransferCyclesLate:cyclesLate];
+    }
+}
+
+static bool s_sio_driver_load(struct GBASIODriver* driver) {
+    struct IOSSSIODriver* custom = (struct IOSSSIODriver*)driver;
+    EmulatorBridge* b = custom ? custom->bridge : nil;
+    if (!b) return false;
+    b->_localInSio = true;
+    [b syncSIORegistersClearBusy:NO];
+    if (b->_socketFd >= 0) [b sendFrameHeartbeat];
+    return true;
+}
+
+static bool s_sio_driver_unload(struct GBASIODriver* driver) {
+    struct IOSSSIODriver* custom = (struct IOSSSIODriver*)driver;
+    EmulatorBridge* b = custom ? custom->bridge : nil;
+    if (!b) return false;
+    b->_localInSio = false;
+    b->_sioWaitingTransferId = 0;
+    b->_sioReplyReady = false;
+    if (b->_gba && mTimingIsScheduled(&b->_gba->timing, &b->_sioEvent)) {
+        mTimingDeschedule(&b->_gba->timing, &b->_sioEvent);
+    }
+    if (b->_socketFd >= 0) [b sendFrameHeartbeat];
+    return true;
 }
 
 static uint16_t s_sio_write_register(struct GBASIODriver* driver, uint32_t address, uint16_t value) {
@@ -441,6 +487,9 @@ static void* s_beacon_worker(void* arg) {
         if (_persistentRewind) [self saveRewindBufferToDisk];
     }
     if (_gba) {
+        if (mTimingIsScheduled(&_gba->timing, &_sioEvent)) {
+            mTimingDeschedule(&_gba->timing, &_sioEvent);
+        }
         GBASIOSetDriver(&_gba->sio, NULL, SIO_MULTI);
         _gba = NULL;
     }
@@ -493,7 +542,13 @@ static void* s_beacon_worker(void* arg) {
         if (_gba) {
             memset(&_sioDriver, 0, sizeof(_sioDriver));
             _sioDriver.bridge = self;
+            _sioDriver.d.load = s_sio_driver_load;
+            _sioDriver.d.unload = s_sio_driver_unload;
             _sioDriver.d.writeRegister = s_sio_write_register;
+            memset(&_sioEvent, 0, sizeof(_sioEvent));
+            _sioEvent.context = (__bridge void*)self;
+            _sioEvent.callback = s_sio_finish_cb;
+            _sioEvent.name = "LinkBoy SIO";
             GBASIOSetDriver(&_gba->sio, &_sioDriver.d, SIO_MULTI);
 
             _gba->memory.io[REG_SIOMULTI0 >> 1] = 0xFFFF;
@@ -622,6 +677,12 @@ static void* s_beacon_worker(void* arg) {
     _transferCounter = 0;
     _frameId = 0;
     _remoteFrameId = 0;
+    _peerReady = false;
+    _peerInSio = false;
+    _sioWaitingTransferId = 0;
+    _sioReplyReady = false;
+    _sioConsecutiveTimeouts = 0;
+    _lastHeartbeatNs = 0;
     _isConnected = YES;
     _linkMode = GBALinkModeConnected;
     _isHost = NO;
@@ -659,7 +720,15 @@ static void* s_beacon_worker(void* arg) {
     _transferCounter = 0;
     _frameId = 0;
     _remoteFrameId = 0;
+    _peerReady = false;
+    _peerInSio = false;
+    _sioWaitingTransferId = 0;
+    _sioReplyReady = false;
+    _sioConsecutiveTimeouts = 0;
     _isPaused = NO;
+    if (_gba && mTimingIsScheduled(&_gba->timing, &_sioEvent)) {
+        mTimingDeschedule(&_gba->timing, &_sioEvent);
+    }
     _isConnected = NO;
     _linkMode = GBALinkModeSinglePlayer;
     _isHost = NO;
@@ -1117,11 +1186,49 @@ static void* s_emu_thread_main(void* arg) {
         }
         if (nextDeadlineNs > nowNs) {
             uint64_t waitNs = nextDeadlineNs - nowNs;
-            struct timespec ts;
-            ts.tv_sec = (time_t)(waitNs / NSEC_PER_SEC);
-            ts.tv_nsec = (long)(waitNs % NSEC_PER_SEC);
-            nanosleep(&ts, NULL);
+            if (_socketFd >= 0) {
+                while (nowNs < nextDeadlineNs && _isRunning && _socketFd >= 0) {
+                    int remMs = (int)((nextDeadlineNs - nowNs) / NSEC_PER_MSEC);
+                    if (remMs < 1) remMs = 1;
+                    if (remMs > 16) remMs = 16;
+                    struct pollfd pfd = { .fd = _socketFd, .events = POLLIN, .revents = 0 };
+                    int pr = poll(&pfd, 1, remMs);
+                    if (pr > 0) {
+                        pthread_mutex_lock(&_coreMutex);
+                        [self processNetworkPackets];
+                        pthread_mutex_unlock(&_coreMutex);
+                    }
+                    nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                }
+            } else {
+                struct timespec ts;
+                ts.tv_sec = (time_t)(waitNs / NSEC_PER_SEC);
+                ts.tv_nsec = (long)(waitNs % NSEC_PER_SEC);
+                nanosleep(&ts, NULL);
+            }
         }
+    }
+}
+
+- (void)sendFrameHeartbeat {
+    if (_socketFd < 0) return;
+    if (_playerId == 0) {
+        GBAPacketFrameSync fs;
+        memset(&fs, 0, sizeof(fs));
+        fs.frame_id = _frameId;
+        fs.is_turbo = gba_turbo_is_active(&_turbo) ? 1 : 0;
+        fs.multiplier = _turbo.multiplier;
+        fs.is_paused = _isPaused ? 1 : 0;
+        fs.flags = _localInSio ? 1 : 0;
+        gba_link_send_packet(_socketFd, PKT_FRAME_SYNC, 0, &fs, sizeof(fs));
+    } else {
+        GBAPacketFrameAck ack;
+        memset(&ack, 0, sizeof(ack));
+        ack.frame_id = _frameId;
+        ack.local_send_data = _gba ? _gba->memory.io[REG_SIOMLT_SEND >> 1] : _localSendData;
+        ack.siocnt = _gba ? _gba->sio.siocnt : 0;
+        ack.ready = (uint8_t)(1 | (_localInSio ? 2 : 0));
+        gba_link_send_packet(_socketFd, PKT_FRAME_ACK, _playerId, &ack, sizeof(ack));
     }
 }
 
@@ -1140,12 +1247,15 @@ static void* s_emu_thread_main(void* arg) {
     } else if (hdr->type == PKT_HANDSHAKE) {
         GBAPacketHandshake hs;
         if (gba_link_recv_payload(_socketFd, hdr, &hs, sizeof(hs)) > 0 && _playerId == 0) {
+            _peerReady = true;
             GBAPacketWelcome w;
             memset(&w, 0, sizeof(w));
             w.assigned_id = 1;
             w.total_players = 2;
             w.turbo_multiplier = _turbo.multiplier;
-            w.flags = (gba_turbo_is_active(&_turbo) ? 1 : 0) | (_isPaused ? 2 : 0);
+            w.flags = (gba_turbo_is_active(&_turbo) ? 1 : 0)
+                    | (_isPaused ? 2 : 0)
+                    | (_localInSio ? 4 : 0);
             w.host_frame = _frameId;
             strncpy(w.host_name, [_gameTitle UTF8String], sizeof(w.host_name) - 1);
             gba_link_send_packet(_socketFd, PKT_WELCOME, 0, &w, sizeof(w));
@@ -1159,33 +1269,35 @@ static void* s_emu_thread_main(void* arg) {
             }
             gba_turbo_set_remote(&_turbo, 0, (w.flags & 1) != 0);
             _isPaused = (w.flags & 2) != 0;
+            _peerInSio = (w.flags & 4) != 0;
             _remoteFrameId = w.host_frame;
             _frameId = w.host_frame;
+            _peerReady = true;
             [self syncSIORegistersClearBusy:YES];
+            [self sendFrameHeartbeat];
         }
         return true;
     } else if (hdr->type == PKT_FRAME_SYNC) {
         GBAPacketFrameSync fs;
         if (gba_link_recv_payload(_socketFd, hdr, &fs, sizeof(fs)) > 0 && _playerId != 0) {
+            _peerReady = true;
             _remoteFrameId = fs.frame_id;
+            _peerInSio = (fs.flags & 1) != 0;
             if (gba_turbo_is_valid_multiplier(fs.multiplier)) {
                 gba_turbo_set_multiplier(&_turbo, fs.multiplier);
             }
             gba_turbo_set_remote(&_turbo, 0, fs.is_turbo != 0);
             _isPaused = (fs.is_paused != 0);
-            GBAPacketFrameAck ack;
-            memset(&ack, 0, sizeof(ack));
-            ack.frame_id = _frameId;
-            ack.local_send_data = _localSendData;
-            ack.siocnt = _gba ? _gba->sio.siocnt : 0;
-            ack.ready = 1;
-            gba_link_send_packet(_socketFd, PKT_FRAME_ACK, _playerId, &ack, sizeof(ack));
+            [self sendFrameHeartbeat];
         }
         return true;
     } else if (hdr->type == PKT_FRAME_ACK) {
         GBAPacketFrameAck ack;
         if (gba_link_recv_payload(_socketFd, hdr, &ack, sizeof(ack)) > 0 && _playerId == 0) {
+            _peerReady = true;
             _remoteFrameId = ack.frame_id;
+            _peerInSio = (ack.ready & 2) != 0 || ((ack.siocnt & 0x3000) == 0x2000);
+            _sioConsecutiveTimeouts = 0;
         }
         return true;
     } else if (hdr->type == PKT_PING) {
@@ -1198,23 +1310,38 @@ static void* s_emu_thread_main(void* arg) {
         GBAPacketSIOMulti pkt;
         if (gba_link_recv_payload(_socketFd, hdr, &pkt, sizeof(pkt)) > 0) {
             if (_playerId == 0) {
-                /* Host: ignore stale replies from a transfer that already timed out. */
-                if (pkt.transfer_id == _transferCounter) {
+                _sioConsecutiveTimeouts = 0;
+                if (_sioWaitingTransferId != 0 && pkt.transfer_id == _sioWaitingTransferId) {
+                    _sioReplyData = pkt.data[1];
+                    _sioReplyReady = true;
                     if (outReply) *outReply = pkt;
                     if (gotSio) *gotSio = true;
                 }
             } else {
+                bool inMulti = _gba && (_localInSio || ((_gba->sio.siocnt & 0x3000) == 0x2000));
+                if (inMulti && !_isPaused && pkt.frame_id > _frameId && _core) {
+                    uint32_t behind = pkt.frame_id - _frameId;
+                    if (behind <= 4) {
+                        while (_frameId < pkt.frame_id) {
+                            _core->runFrame(_core);
+                            _frameId++;
+                        }
+                        [self sendFrameHeartbeat];
+                    }
+                }
+                uint16_t guestSend = _gba ? _gba->memory.io[REG_SIOMLT_SEND >> 1] : _localSendData;
                 _transferCounter = pkt.transfer_id;
                 GBAPacketSIOMulti reply;
                 memset(&reply, 0, sizeof(reply));
                 reply.transfer_id = pkt.transfer_id;
                 reply.data[0] = pkt.data[0];
-                reply.data[_playerId] = _localSendData;
+                reply.data[_playerId] = inMulti ? guestSend : 0xFFFF;
+                reply.frame_id = _frameId;
                 gba_link_send_packet(_socketFd, PKT_SIO_MULTI, _playerId, &reply, sizeof(reply));
 
-                if (_gba) {
+                if (inMulti && _gba) {
                     _gba->memory.io[REG_SIOMULTI0 >> 1] = pkt.data[0];
-                    _gba->memory.io[REG_SIOMULTI1 >> 1] = _localSendData;
+                    _gba->memory.io[REG_SIOMULTI1 >> 1] = guestSend;
                     _gba->memory.io[REG_SIOMULTI2 >> 1] = 0xFFFF;
                     _gba->memory.io[REG_SIOMULTI3 >> 1] = 0xFFFF;
                     uint16_t prevCnt = _gba->sio.siocnt;
@@ -1376,84 +1503,88 @@ static void* s_emu_thread_main(void* arg) {
 
 }
 
+- (void)finishSIOTransferCyclesLate:(uint32_t)cyclesLate {
+    if (!_gba) return;
+    if (_socketFd >= 0 && _sioWaitingTransferId != 0) {
+        [self processNetworkPackets];
+        if (!_sioReplyReady && _peerInSio && _sioConsecutiveTimeouts < 3) {
+            for (int w = 0; w < 24 && !_sioReplyReady && _socketFd >= 0; w++) {
+                struct pollfd pfd = { .fd = _socketFd, .events = POLLIN, .revents = 0 };
+                if (poll(&pfd, 1, 1) > 0) {
+                    [self processNetworkPackets];
+                }
+            }
+            if (!_sioReplyReady) _sioConsecutiveTimeouts++;
+            else _sioConsecutiveTimeouts = 0;
+        }
+    }
+
+    _gba->memory.io[REG_SIOMULTI0 >> 1] = _localSendData;
+    _gba->memory.io[REG_SIOMULTI1 >> 1] = (_sioWaitingTransferId != 0 && _sioReplyReady) ? _sioReplyData : 0xFFFF;
+    _gba->memory.io[REG_SIOMULTI2 >> 1] = 0xFFFF;
+    _gba->memory.io[REG_SIOMULTI3 >> 1] = 0xFFFF;
+
+    uint16_t cnt = (_sioPendingSiocnt & ~0x00FC) | 0x0008;
+    if (_socketFd < 0 || !_peerInSio || (_sioWaitingTransferId != 0 && !_sioReplyReady)) {
+        cnt |= 0x0040;
+    }
+    _gba->sio.siocnt = cnt;
+    _gba->memory.io[REG_SIOCNT >> 1] = cnt;
+
+    _sioWaitingTransferId = 0;
+    _sioReplyReady = false;
+
+    if (cnt & 0x4000) {
+        GBARaiseIRQ(_gba, GBA_IRQ_SIO, cyclesLate);
+    }
+}
+
 - (uint16_t)handleSIOWriteAddress:(uint32_t)address value:(uint16_t)value {
     if (!_gba) return value;
 
     if (address == REG_SIOMLT_SEND) {
         _localSendData = value;
-        if (_socketFd >= 0 && _playerId != 0) {
-            [self processNetworkPackets];
-        }
+        _gba->memory.io[REG_SIOMLT_SEND >> 1] = value;
         return value;
     }
 
     if (address == REG_SIOCNT) {
         if (value & 0x80) {
-            if (_socketFd >= 0) {
-                if (_playerId == 0) {
-                    for (int w = 0; w < 25 && _socketFd >= 0 && (int32_t)(_frameId - _remoteFrameId) > 1; w++) {
-                        [self processNetworkPackets];
-                        if ((int32_t)(_frameId - _remoteFrameId) <= 1 || _socketFd < 0) break;
-                        struct pollfd pfd = { .fd = _socketFd, .events = POLLIN, .revents = 0 };
-                        poll(&pfd, 1, 1);
-                    }
-                    if (_socketFd < 0) {
-                        return (value & ~0x0080) | 0x0040;
-                    }
-
-                    /* Master: Send multi packet to Client */
+            _localSendData = _gba->memory.io[REG_SIOMLT_SEND >> 1];
+            if (_socketFd >= 0 && _playerId == 0) {
+                _sioPendingSiocnt = (value & ~0x007C) | 0x0088;
+                if (_peerInSio) {
                     GBAPacketSIOMulti pkt;
                     memset(&pkt, 0, sizeof(pkt));
-                    pkt.transfer_id = ++_transferCounter;
+                    _sioWaitingTransferId = ++_transferCounter;
+                    _sioReplyReady = false;
+                    _sioReplyData = 0xFFFF;
+                    pkt.transfer_id = _sioWaitingTransferId;
                     pkt.data[0] = _localSendData;
                     pkt.siocnt = value;
-
+                    pkt.frame_id = _frameId;
                     if (gba_link_send_packet(_socketFd, PKT_SIO_MULTI, 0, &pkt, sizeof(pkt)) < 0) {
                         [self disconnect];
                         return (value & ~0x0080) | 0x0040;
                     }
-
-                    bool gotReply = false;
-                    GBAPacketSIOMulti clientPkt;
-                    memset(&clientPkt, 0, sizeof(clientPkt));
-
-                    int maxAttempts = 150;
-                    for (int attempt = 0; attempt < maxAttempts && !gotReply && _socketFd >= 0; attempt++) {
-                        GBALinkHeader replyHdr;
-                        int r = gba_link_recv_header(_socketFd, &replyHdr);
-                        if (r > 0) {
-                            if (![self handleIncomingHeader:&replyHdr gotSIO:&gotReply outReply:&clientPkt]) break;
-                            continue;
-                        } else if (r == GBA_LINK_RECV_WOULDBLOCK) {
-                            struct pollfd pfd = { .fd = _socketFd, .events = POLLIN, .revents = 0 };
-                            if (poll(&pfd, 1, 1) <= 0) continue;
-                        } else {
-                            [self disconnect];
-                            break;
-                        }
-                    }
-
-                    if (gotReply && _gba) {
-                        _gba->memory.io[REG_SIOMULTI0 >> 1] = pkt.data[0];
-                        _gba->memory.io[REG_SIOMULTI1 >> 1] = clientPkt.data[1];
-                        _gba->memory.io[REG_SIOMULTI2 >> 1] = 0xFFFF;
-                        _gba->memory.io[REG_SIOMULTI3 >> 1] = 0xFFFF;
-                        value = (value & ~0x00FC) | 0x0008;
-                        _gba->sio.siocnt = value;
-                        _gba->memory.io[REG_SIOCNT >> 1] = value;
-                        if (value & 0x4000) {
-                            GBARaiseIRQ(_gba, GBA_IRQ_SIO, 0);
-                        }
-                    } else {
-                        value = (value & ~0x0080) | 0x0040;
-                    }
                 } else {
-                    [self processNetworkPackets];
+                    _sioWaitingTransferId = 0;
+                    _sioReplyReady = false;
                 }
+                int cycles = GBASIOCyclesPerTransfer[value & 3][1];
+                if (cycles <= 0) cycles = 12000;
+                if (mTimingIsScheduled(&_gba->timing, &_sioEvent)) {
+                    mTimingDeschedule(&_gba->timing, &_sioEvent);
+                }
+                mTimingSchedule(&_gba->timing, &_sioEvent, cycles);
+                return _sioPendingSiocnt;
+            } else if (_socketFd >= 0 && _playerId != 0) {
+                return (value & ~0x00BC) | ((_playerId & 0x03) << 4) | 0x000C;
             } else {
-                value = (value & ~0x0080) | 0x0040;
+                return (value & ~0x0080) | 0x0040;
             }
         } else if (_socketFd >= 0) {
+            _localInSio = ((value & 0x3000) == 0x2000) && ((_gba->sio.rcnt & 0xC000) != 0x8000);
             value = (value & ~0x003C) | ((_playerId & 0x03) << 4) | 0x0008;
             if (_playerId != 0) value |= 0x0004;
             _gba->sio.siocnt = value;
@@ -1480,6 +1611,12 @@ static void* s_emu_thread_main(void* arg) {
             _transferCounter = 0;
             _frameId = 0;
             _remoteFrameId = 0;
+            _peerReady = false;
+            _peerInSio = false;
+            _sioWaitingTransferId = 0;
+            _sioReplyReady = false;
+            _sioConsecutiveTimeouts = 0;
+            _lastHeartbeatNs = 0;
             _isConnected = YES;
             _linkMode = GBALinkModeConnected;
 
@@ -1497,26 +1634,23 @@ static void* s_emu_thread_main(void* arg) {
     [self processNetworkPackets];
 
     if (_core && !_isPaused) {
-        if (_socketFd >= 0) {
+        if (_socketFd >= 0 && _peerReady) {
+            uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (_playerId == 0) {
-                bool sioMulti = _gba && ((_gba->sio.siocnt & 0x3000) == 0x2000);
-                int32_t maxLead = sioMulti ? 1 : 2;
-                for (int w = 0; w < 20 && _socketFd >= 0 && (int32_t)(_frameId - _remoteFrameId) > maxLead; w++) {
-                    struct pollfd pfd = { .fd = _socketFd, .events = POLLIN, .revents = 0 };
-                    poll(&pfd, 1, 2);
-                    [self processNetworkPackets];
-                }
-                if (_socketFd >= 0 && (int32_t)(_frameId - _remoteFrameId) > maxLead) {
+                int32_t maxLead = (_localInSio || _peerInSio) ? 2 : 6;
+                if ((int32_t)(_frameId - _remoteFrameId) > maxLead) {
+                    if ((nowNs - _lastHeartbeatNs) >= 20000000ULL) {
+                        [self sendFrameHeartbeat];
+                        _lastHeartbeatNs = nowNs;
+                    }
                     return;
                 }
             } else {
-                for (int w = 0; w < 10 && _socketFd >= 0 && (int32_t)(_frameId - _remoteFrameId) >= 1; w++) {
-                    struct pollfd pfd = { .fd = _socketFd, .events = POLLIN, .revents = 0 };
-                    poll(&pfd, 1, 1);
-                    [self processNetworkPackets];
-                    if (_isPaused) return;
-                }
-                if (_socketFd >= 0 && (int32_t)(_frameId - _remoteFrameId) >= 1) {
+                if ((int32_t)(_frameId - _remoteFrameId) >= 1) {
+                    if ((nowNs - _lastHeartbeatNs) >= 25000000ULL) {
+                        [self sendFrameHeartbeat];
+                        _lastHeartbeatNs = nowNs;
+                    }
                     return;
                 }
             }
@@ -1555,24 +1689,8 @@ static void* s_emu_thread_main(void* arg) {
             _frameId++;
 
             if (_socketFd >= 0) {
-                if (_playerId == 0) {
-                    GBAPacketFrameSync fs;
-                    memset(&fs, 0, sizeof(fs));
-                    fs.frame_id = _frameId;
-                    fs.is_turbo = gba_turbo_is_active(&_turbo) ? 1 : 0;
-                    fs.multiplier = _turbo.multiplier;
-                    fs.is_paused = _isPaused ? 1 : 0;
-                    fs.flags = (_gba && (_gba->sio.siocnt & 0x3000) == 0x2000) ? 1 : 0;
-                    gba_link_send_packet(_socketFd, PKT_FRAME_SYNC, 0, &fs, sizeof(fs));
-                } else {
-                    GBAPacketFrameAck ack;
-                    memset(&ack, 0, sizeof(ack));
-                    ack.frame_id = _frameId;
-                    ack.local_send_data = _localSendData;
-                    ack.siocnt = _gba ? _gba->sio.siocnt : 0;
-                    ack.ready = 1;
-                    gba_link_send_packet(_socketFd, PKT_FRAME_ACK, _playerId, &ack, sizeof(ack));
-                }
+                [self sendFrameHeartbeat];
+                _lastHeartbeatNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             }
         }
 
