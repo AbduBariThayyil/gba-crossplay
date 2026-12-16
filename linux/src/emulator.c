@@ -4,6 +4,7 @@
 #include "../../core/turbo_sync.h"
 
 #include <mgba/core/core.h>
+#include <mgba/core/config.h>
 #include <mgba/core/interface.h>
 #include <mgba/core/serialize.h>
 #include <mgba-util/vfs.h>
@@ -19,6 +20,7 @@
 #include <unistd.h>
 #include <zlib.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -53,13 +55,27 @@ struct GBAEmulator {
     uint16_t local_send_data;
     uint32_t transfer_counter;
 
-    /* Batched Audio Buffer */
+    /* Batched Audio Buffer + Turbo Box-Average Resampler */
     int16_t audio_buf[256 * 2];
     size_t audio_buf_count;
+    int32_t turbo_acc_l;
+    int32_t turbo_acc_r;
+    uint32_t turbo_acc_n;
 
     GBATurboCoordinator turbo;
     char title[16];
     uint32_t crc32;
+
+    /* Lockstep & State Sync */
+    uint32_t frame_id;
+    uint32_t remote_frame_id;
+    bool state_ack_received;
+    uint32_t state_ack_frame;
+    bool pause_ack_received;
+    bool host_menu_paused;
+    char rwb_path[1024];
+    bool resume_on_start;
+    bool persistent_rewind;
 
     /* In-Memory Rewind Ring Buffer (zlib-compressed, dynamically sized) */
     struct RewindSlot* rewind_ring;
@@ -81,6 +97,22 @@ struct GBAEmulator {
     bool is_paused;
 };
 
+static void sync_sio_registers(GBAEmulator* emu, bool clear_busy) {
+    if (!emu || !emu->gba) return;
+    uint16_t siocnt = emu->gba->sio.siocnt;
+    if ((siocnt & 0x3000) == 0 && (emu->gba->memory.io[REG_SIOCNT >> 1] & 0x3000) != 0) {
+        siocnt = emu->gba->memory.io[REG_SIOCNT >> 1];
+    }
+    siocnt = (siocnt & ~0x003C) | ((emu->player_id & 0x03) << 4);
+    if (emu->socket_fd >= 0) {
+        siocnt |= 0x0008; /* Ready / SD high */
+        if (emu->player_id != 0) siocnt |= 0x0004; /* Slave flag */
+    }
+    if (clear_busy) siocnt &= ~0x00C0;
+    emu->gba->sio.siocnt = siocnt;
+    emu->gba->memory.io[REG_SIOCNT >> 1] = siocnt;
+}
+
 static bool handle_incoming_packet(GBAEmulator* emu, const GBALinkHeader* hdr, bool* got_sio_reply, GBAPacketSIOMulti* out_sio_reply) {
     if (!emu || !hdr || emu->socket_fd < 0) return false;
 
@@ -101,8 +133,47 @@ static bool handle_incoming_packet(GBAEmulator* emu, const GBALinkHeader* hdr, b
             welcome.assigned_id = 1;
             welcome.total_players = 2;
             welcome.turbo_multiplier = emu->turbo.multiplier;
+            welcome.flags = (gba_turbo_is_active(&emu->turbo) ? 1 : 0) | (emu->is_paused ? 2 : 0);
+            welcome.host_frame = emu->frame_id;
             snprintf(welcome.host_name, sizeof(welcome.host_name), "%s", emu->title[0] ? emu->title : "GBA Host");
             gba_link_send_packet(emu->socket_fd, PKT_WELCOME, 0, &welcome, sizeof(welcome));
+        }
+        return true;
+    } else if (hdr->type == PKT_WELCOME) {
+        GBAPacketWelcome welcome;
+        if (gba_link_recv_payload(emu->socket_fd, hdr, &welcome, sizeof(welcome)) > 0 && emu->player_id != 0) {
+            if (gba_turbo_is_valid_multiplier(welcome.turbo_multiplier)) {
+                gba_turbo_set_multiplier(&emu->turbo, welcome.turbo_multiplier);
+            }
+            gba_turbo_set_remote(&emu->turbo, 0, (welcome.flags & 1) != 0);
+            emu->is_paused = (welcome.flags & 2) != 0;
+            emu->remote_frame_id = welcome.host_frame;
+            emu->frame_id = welcome.host_frame;
+            sync_sio_registers(emu, true);
+        }
+        return true;
+    } else if (hdr->type == PKT_FRAME_SYNC) {
+        GBAPacketFrameSync fs;
+        if (gba_link_recv_payload(emu->socket_fd, hdr, &fs, sizeof(fs)) > 0 && emu->player_id != 0) {
+            emu->remote_frame_id = fs.frame_id;
+            if (gba_turbo_is_valid_multiplier(fs.multiplier)) {
+                gba_turbo_set_multiplier(&emu->turbo, fs.multiplier);
+            }
+            gba_turbo_set_remote(&emu->turbo, 0, fs.is_turbo != 0);
+            emu->is_paused = (fs.is_paused != 0);
+            GBAPacketFrameAck ack;
+            memset(&ack, 0, sizeof(ack));
+            ack.frame_id = emu->frame_id;
+            ack.local_send_data = emu->local_send_data;
+            ack.siocnt = emu->gba ? emu->gba->sio.siocnt : 0;
+            ack.ready = 1;
+            gba_link_send_packet(emu->socket_fd, PKT_FRAME_ACK, emu->player_id, &ack, sizeof(ack));
+        }
+        return true;
+    } else if (hdr->type == PKT_FRAME_ACK) {
+        GBAPacketFrameAck ack;
+        if (gba_link_recv_payload(emu->socket_fd, hdr, &ack, sizeof(ack)) > 0 && emu->player_id == 0) {
+            emu->remote_frame_id = ack.frame_id;
         }
         return true;
     } else if (hdr->type == PKT_PING) {
@@ -115,9 +186,13 @@ static bool handle_incoming_packet(GBAEmulator* emu, const GBALinkHeader* hdr, b
         GBAPacketSIOMulti multi_pkt;
         if (gba_link_recv_payload(emu->socket_fd, hdr, &multi_pkt, sizeof(multi_pkt)) > 0) {
             if (emu->player_id == 0) {
-                if (out_sio_reply) *out_sio_reply = multi_pkt;
-                if (got_sio_reply) *got_sio_reply = true;
+                /* Host: ignore stale replies from a transfer that already timed out. */
+                if (multi_pkt.transfer_id == emu->transfer_counter) {
+                    if (out_sio_reply) *out_sio_reply = multi_pkt;
+                    if (got_sio_reply) *got_sio_reply = true;
+                }
             } else {
+                emu->transfer_counter = multi_pkt.transfer_id;
                 GBAPacketSIOMulti reply;
                 memset(&reply, 0, sizeof(reply));
                 reply.transfer_id = multi_pkt.transfer_id;
@@ -130,8 +205,9 @@ static bool handle_incoming_packet(GBAEmulator* emu, const GBALinkHeader* hdr, b
                     emu->gba->memory.io[REG_SIOMULTI1 >> 1] = emu->local_send_data;
                     emu->gba->memory.io[REG_SIOMULTI2 >> 1] = 0xFFFF;
                     emu->gba->memory.io[REG_SIOMULTI3 >> 1] = 0xFFFF;
-                    emu->gba->memory.io[REG_SIOCNT >> 1] &= ~0x00C0;
-                    if (emu->gba->memory.io[REG_SIOCNT >> 1] & 0x4000) {
+                    uint16_t prev_cnt = emu->gba->sio.siocnt;
+                    sync_sio_registers(emu, true);
+                    if (prev_cnt & 0x4000) {
                         GBARaiseIRQ(emu->gba, GBA_IRQ_SIO, 0);
                     }
                 }
@@ -143,60 +219,133 @@ static bool handle_incoming_packet(GBAEmulator* emu, const GBALinkHeader* hdr, b
         return false;
     } else if (hdr->type == PKT_SAVE_STATE) {
         if (emu->player_id != 0) {
-            /* Guest: receive and apply save state */
+            /* Guest: align to Host's sync frame and save Guest's OWN state locally
+             * (MyBoy-style: keeps P2 trainer/party intact!). Only fall back to blob if data_size > 0. */
             GBAPacketSaveState pkt;
             if (gba_link_recv_payload(emu->socket_fd, hdr, &pkt, sizeof(pkt)) > 0) {
-                if (!gba_link_state_meta_valid(pkt.slot, pkt.crc32, pkt.data_size, pkt.raw_size, 0)) return true;
-                uint8_t* comp = (uint8_t*)malloc(pkt.data_size);
-                if (comp && gba_link_recv_state_blob(emu->socket_fd, PKT_SAVE_STATE, comp, pkt.data_size, pkt.data_size) > 0
-                    && gba_link_crc32(comp, pkt.data_size) == pkt.crc32) {
-                    uLongf destLen = (uLongf)pkt.raw_size;
-                    uint8_t* raw = (uint8_t*)malloc(destLen);
-                    if (raw && uncompress(raw, &destLen, comp, (uLong)pkt.data_size) == Z_OK) {
-                        struct VFile* vf = VFileMemChunk(raw, (size_t)destLen);
-                        if (vf) {
-                            mCoreLoadStateNamed(emu->core, vf, 0);
-                            vf->close(vf);
+                bool saved = false;
+                if (pkt.data_size == 0) {
+                    if (pkt.slot >= 1 && pkt.slot <= 18) {
+                        uint32_t behind = (uint32_t)(pkt.frame_id - emu->frame_id);
+                        if (emu->frame_id < pkt.frame_id && behind <= 16) {
+                            while (emu->frame_id < pkt.frame_id) {
+                                emu->core->runFrame(emu->core);
+                                emu->frame_id++;
+                            }
+                        }
+                        saved = mCoreSaveState(emu->core, (int)pkt.slot, 0);
+                        if (saved) {
+                            emu->frame_id = pkt.frame_id;
+                            emu->remote_frame_id = pkt.frame_id;
                         }
                     }
-                    free(raw);
+                } else {
+                    if (!gba_link_state_meta_valid(pkt.slot, pkt.crc32, pkt.data_size, pkt.raw_size, 0)) return true;
+                    uint8_t* comp = (uint8_t*)malloc(pkt.data_size);
+                    if (comp && gba_link_recv_state_blob(emu->socket_fd, PKT_SAVE_STATE, comp, pkt.data_size, pkt.data_size) > 0
+                        && gba_link_crc32(comp, pkt.data_size) == pkt.crc32) {
+                        uLongf destLen = (uLongf)pkt.raw_size;
+                        uint8_t* raw = (uint8_t*)malloc(destLen);
+                        if (raw && uncompress(raw, &destLen, comp, (uLong)pkt.data_size) == Z_OK) {
+                            struct VFile* vf = VFileMemChunk(raw, (size_t)destLen);
+                            if (vf) {
+                                saved = mCoreLoadStateNamed(emu->core, vf, 0);
+                                vf->close(vf);
+                            }
+                        }
+                        free(raw);
+                    }
+                    free(comp);
+                    if (saved) {
+                        emu->frame_id = pkt.frame_id;
+                        emu->remote_frame_id = pkt.frame_id;
+                        emu->transfer_counter = pkt.transfer_counter;
+                        sync_sio_registers(emu, true);
+                        gba_audio_clear();
+                        emu->audio_buf_count = 0;
+                    }
                 }
-                free(comp);
+                GBAPacketStateAck ack = { .frame_id = pkt.frame_id, .kind = 0, .ok = saved ? 1 : 0, .pad = 0 };
+                gba_link_send_packet(emu->socket_fd, PKT_STATE_ACK, emu->player_id, &ack, sizeof(ack));
             }
         }
         return true;
     } else if (hdr->type == PKT_LOAD_STATE) {
         if (emu->player_id != 0) {
-            /* Guest: receive and apply load state */
+            /* Guest: load Guest's OWN saved slot at synced frame + clear SIO busy bits */
             GBAPacketLoadState pkt;
             if (gba_link_recv_payload(emu->socket_fd, hdr, &pkt, sizeof(pkt)) > 0) {
-                if (!gba_link_state_meta_valid(pkt.slot, pkt.crc32, pkt.data_size, pkt.raw_size, 0)) return true;
-                uint8_t* comp = (uint8_t*)malloc(pkt.data_size);
-                if (comp && gba_link_recv_state_blob(emu->socket_fd, PKT_LOAD_STATE, comp, pkt.data_size, pkt.data_size) > 0
-                    && gba_link_crc32(comp, pkt.data_size) == pkt.crc32) {
-                    uLongf destLen = (uLongf)pkt.raw_size;
-                    uint8_t* raw = (uint8_t*)malloc(destLen);
-                    if (raw && uncompress(raw, &destLen, comp, (uLong)pkt.data_size) == Z_OK) {
-                        struct VFile* vf = VFileMemChunk(raw, (size_t)destLen);
-                        if (vf) {
-                            mCoreLoadStateNamed(emu->core, vf, 0);
-                            emu->core->runFrame(emu->core);
-                            vf->close(vf);
-                        }
+                bool loaded = false;
+                if (pkt.data_size == 0) {
+                    if (pkt.slot >= 1 && pkt.slot <= 18) {
+                        loaded = mCoreLoadState(emu->core, (int)pkt.slot, 0);
                     }
-                    free(raw);
+                } else {
+                    if (!gba_link_state_meta_valid(pkt.slot, pkt.crc32, pkt.data_size, pkt.raw_size, 0)) return true;
+                    uint8_t* comp = (uint8_t*)malloc(pkt.data_size);
+                    if (comp && gba_link_recv_state_blob(emu->socket_fd, PKT_LOAD_STATE, comp, pkt.data_size, pkt.data_size) > 0
+                        && gba_link_crc32(comp, pkt.data_size) == pkt.crc32) {
+                        uLongf destLen = (uLongf)pkt.raw_size;
+                        uint8_t* raw = (uint8_t*)malloc(destLen);
+                        if (raw && uncompress(raw, &destLen, comp, (uLong)pkt.data_size) == Z_OK) {
+                            struct VFile* vf = VFileMemChunk(raw, (size_t)destLen);
+                            if (vf) {
+                                loaded = mCoreLoadStateNamed(emu->core, vf, 0);
+                                vf->close(vf);
+                            }
+                        }
+                        free(raw);
+                    }
+                    free(comp);
                 }
-                free(comp);
+                if (loaded) {
+                    emu->frame_id = pkt.frame_id;
+                    emu->remote_frame_id = pkt.frame_id;
+                    emu->transfer_counter = pkt.transfer_counter;
+                    sync_sio_registers(emu, true);
+                    gba_audio_clear();
+                    emu->audio_buf_count = 0;
+                    emu->core->runFrame(emu->core);
+                }
+                GBAPacketStateAck ack = { .frame_id = pkt.frame_id, .kind = 1, .ok = loaded ? 1 : 0, .pad = 0 };
+                gba_link_send_packet(emu->socket_fd, PKT_STATE_ACK, emu->player_id, &ack, sizeof(ack));
             }
+        }
+        return true;
+    } else if (hdr->type == PKT_STATE_ACK) {
+        GBAPacketStateAck ack;
+        if (gba_link_recv_payload(emu->socket_fd, hdr, &ack, sizeof(ack)) > 0 && emu->player_id == 0) {
+            emu->state_ack_received = true;
+            emu->state_ack_frame = ack.frame_id;
+            emu->remote_frame_id = ack.frame_id;
         }
         return true;
     } else if (hdr->type == PKT_PAUSE_SYNC) {
         if (emu->player_id != 0) {
-            /* Guest: sync pause state from host */
+            /* Guest: catch up to Host's pause frame if slightly behind, then pause & ack */
             GBAPacketPauseSync pkt;
             if (gba_link_recv_payload(emu->socket_fd, hdr, &pkt, sizeof(pkt)) > 0) {
-                emu->is_paused = pkt.is_paused;
+                if (pkt.is_paused && emu->frame_id < pkt.frame_id) {
+                    uint32_t behind = (uint32_t)(pkt.frame_id - emu->frame_id);
+                    if (behind <= 16) {
+                        while (emu->frame_id < pkt.frame_id) {
+                            emu->core->runFrame(emu->core);
+                            emu->frame_id++;
+                        }
+                    }
+                }
+                emu->is_paused = (pkt.is_paused != 0);
+                emu->remote_frame_id = pkt.frame_id;
+                GBAPacketPauseAck pack = { .frame_id = emu->frame_id, .is_paused = pkt.is_paused };
+                gba_link_send_packet(emu->socket_fd, PKT_PAUSE_ACK, emu->player_id, &pack, sizeof(pack));
             }
+        }
+        return true;
+    } else if (hdr->type == PKT_PAUSE_ACK) {
+        GBAPacketPauseAck pack;
+        if (gba_link_recv_payload(emu->socket_fd, hdr, &pack, sizeof(pack)) > 0 && emu->player_id == 0) {
+            emu->pause_ack_received = true;
+            emu->remote_frame_id = pack.frame_id;
         }
         return true;
     } else {
@@ -211,28 +360,51 @@ static void av_post_audio_frame(struct mAVStream* stream, int16_t left, int16_t 
     if (!custom || !custom->emu) return;
     GBAEmulator* emu = custom->emu;
 
-    static uint32_t s_sample_counter = 0;
-    s_sample_counter++;
-
-    /* Network is polled only on the emu thread (step_frame / SIO write),
-     * never from this audio callback (the old poll raced the emu thread). */
     bool turbo_on = gba_turbo_is_active(&emu->turbo);
     uint8_t mult = emu->turbo.multiplier;
-    if (!gba_turbo_audio_keep(&emu->turbo, s_sample_counter)) return;
 
-    int repeat = 1;
-    if (turbo_on && mult == GBA_SPEED_0_50X) repeat = 2;
-    else if (turbo_on && mult == GBA_SPEED_0_25X) repeat = 4;
+    if (turbo_on && ((mult >= 4 && mult <= 16) || mult == GBA_SPEED_MAX)) {
+        emu->turbo_acc_l = 0;
+        emu->turbo_acc_r = 0;
+        emu->turbo_acc_n = 0;
+        gba_audio_set_speed(1.0f);
+        return;
+    }
 
-    for (int r = 0; r < repeat; r++) {
-        emu->audio_buf[emu->audio_buf_count * 2] = left;
-        emu->audio_buf[emu->audio_buf_count * 2 + 1] = right;
-        emu->audio_buf_count++;
+    int16_t out_l = left;
+    int16_t out_r = right;
 
-        if (emu->audio_buf_count >= 256) {
-            gba_audio_feed(emu->audio_buf, emu->audio_buf_count, turbo_on);
-            emu->audio_buf_count = 0;
+    if (turbo_on && (mult == 2 || mult == 3)) {
+        gba_audio_set_speed(1.0f);
+        emu->turbo_acc_l += left;
+        emu->turbo_acc_r += right;
+        emu->turbo_acc_n++;
+        if (emu->turbo_acc_n < mult) return;
+        out_l = (int16_t)(emu->turbo_acc_l / (int32_t)emu->turbo_acc_n);
+        out_r = (int16_t)(emu->turbo_acc_r / (int32_t)emu->turbo_acc_n);
+        emu->turbo_acc_l = 0;
+        emu->turbo_acc_r = 0;
+        emu->turbo_acc_n = 0;
+    } else {
+        emu->turbo_acc_l = 0;
+        emu->turbo_acc_r = 0;
+        emu->turbo_acc_n = 0;
+        float speed_scale = 1.0f;
+        if (turbo_on) {
+            if (mult == GBA_SPEED_0_25X) speed_scale = 0.25f;
+            else if (mult == GBA_SPEED_0_50X) speed_scale = 0.50f;
+            else if (mult == GBA_SPEED_0_75X) speed_scale = 0.75f;
         }
+        gba_audio_set_speed(speed_scale);
+    }
+
+    emu->audio_buf[emu->audio_buf_count * 2] = out_l;
+    emu->audio_buf[emu->audio_buf_count * 2 + 1] = out_r;
+    emu->audio_buf_count++;
+
+    if (emu->audio_buf_count >= 256) {
+        gba_audio_feed(emu->audio_buf, emu->audio_buf_count, turbo_on);
+        emu->audio_buf_count = 0;
     }
 }
 
@@ -255,7 +427,18 @@ static uint16_t sio_write_register(struct GBASIODriver* driver, uint32_t address
         if (value & 0x80) {
             if (emu->socket_fd >= 0) {
                 if (emu->player_id == 0) {
-                    /* Master: Send multi packet to Client with extended timeout for Gen 3 multiplayer */
+                    /* Ensure Guest has caught up close to Host frame before initiating SIO transfer */
+                    for (int w = 0; w < 25 && emu->socket_fd >= 0 && (int32_t)(emu->frame_id - emu->remote_frame_id) > 1; w++) {
+                        gba_emulator_process_network(emu);
+                        if ((int32_t)(emu->frame_id - emu->remote_frame_id) <= 1 || emu->socket_fd < 0) break;
+                        struct pollfd pfd = { .fd = emu->socket_fd, .events = POLLIN, .revents = 0 };
+                        poll(&pfd, 1, 1);
+                    }
+                    if (emu->socket_fd < 0) {
+                        return (value & ~0x0080) | 0x0040;
+                    }
+
+                    /* Master: Send multi packet to Guest */
                     GBAPacketSIOMulti pkt;
                     memset(&pkt, 0, sizeof(pkt));
                     pkt.transfer_id = ++emu->transfer_counter;
@@ -267,13 +450,11 @@ static uint16_t sio_write_register(struct GBASIODriver* driver, uint32_t address
                         return (value & ~0x0080) | 0x0040;
                     }
 
-                    /* Extended timeout for SIO reply (Gen 3 multiplayer handshake needs ~50-100ms) */
-                    int max_attempts = 120;
+                    int max_attempts = 150;
                     bool got_reply = false;
                     GBAPacketSIOMulti client_pkt;
                     memset(&client_pkt, 0, sizeof(client_pkt));
 
-                    /* Socket is permanently nonblocking (gba_link_configure_socket). */
                     for (int attempt = 0; attempt < max_attempts && !got_reply && emu->socket_fd >= 0; attempt++) {
                         GBALinkHeader reply_hdr;
                         int r = gba_link_recv_header(emu->socket_fd, &reply_hdr);
@@ -299,30 +480,29 @@ static uint16_t sio_write_register(struct GBASIODriver* driver, uint32_t address
                         emu->gba->memory.io[REG_SIOMULTI2 >> 1] = 0xFFFF;
                         emu->gba->memory.io[REG_SIOMULTI3 >> 1] = 0xFFFF;
 
-                        /* Clear Start bit, Clear Error bit, Set Ready bit */
-                        value = (value & ~0x00C0) | 0x0008;
+                        value = (value & ~0x00FC) | 0x0008;
+                        emu->gba->sio.siocnt = value;
+                        emu->gba->memory.io[REG_SIOCNT >> 1] = value;
 
                         if (value & 0x4000) {
                             GBARaiseIRQ(emu->gba, GBA_IRQ_SIO, 0);
                         }
                     } else {
-                        /* Link timeout: set Error bit (0x40), clear Start bit (0x80) */
                         value = (value & ~0x0080) | 0x0040;
                     }
                 } else {
-                    /* Slave: drain any pending packets */
                     gba_emulator_process_network(emu);
                 }
             } else {
-                /* No cable connected in single player: clear Start bit, set Error bit */
                 value = (value & ~0x0080) | 0x0040;
             }
         } else if (emu->socket_fd >= 0) {
-            /* Keep Ready bit set when cable is connected */
-            value |= 0x0008;
+            value = (value & ~0x003C) | ((emu->player_id & 0x03) << 4) | 0x0008;
             if (emu->player_id != 0) {
                 value |= 0x0004;
             }
+            emu->gba->sio.siocnt = value;
+            emu->gba->memory.io[REG_SIOCNT >> 1] = value;
         }
         return value;
     }
@@ -350,6 +530,11 @@ GBAEmulator* gba_emulator_create(const char* rom_path, uint8_t player_id, int so
 
     emu->player_id = player_id;
     emu->socket_fd = socket_fd;
+    if (socket_fd >= 0) {
+        /* CLI --join passes an already connected socket here; it must be
+           non-blocking before the receive loop touches it. */
+        gba_link_configure_socket(socket_fd);
+    }
     gba_turbo_init(&emu->turbo, player_id, 3);
     gba_turbo_set_callback(&emu->turbo, on_turbo_changed_cb, emu);
 
@@ -361,6 +546,26 @@ GBAEmulator* gba_emulator_create(const char* rom_path, uint8_t player_id, int so
     }
 
     mCoreInitConfig(emu->core, "mgba");
+    {
+        /* Keep battery saves and save states out of the ROM folder:
+           <romdir>/.sav for .sav files, <romdir>/.ss for .ssN states.
+           Set before init/load so mCoreAutoloadSave + mCoreSaveState
+           resolve through these directories. */
+        char sav_dir[1024];
+        char ss_dir[1024];
+        const char* romdir_end = strrchr(rom_path, '/');
+        size_t romdir_len = romdir_end ? (size_t)(romdir_end - rom_path) : 0;
+        if (romdir_len > 0 && romdir_len < 1000) {
+            snprintf(sav_dir, sizeof(sav_dir), "%.*s/.sav", (int)romdir_len, rom_path);
+            snprintf(ss_dir, sizeof(ss_dir), "%.*s/.ss", (int)romdir_len, rom_path);
+            mkdir(sav_dir, 0755);
+            mkdir(ss_dir, 0755);
+            mCoreConfigSetOverrideValue(&emu->core->config, "savegamePath", sav_dir);
+            mCoreConfigSetOverrideValue(&emu->core->config, "savestatePath", ss_dir);
+            /* dirs.save/state are attached after mCoreLoadFile below
+               (loadROM resets the dir set). Nothing to do here. */
+        }
+    }
     if (!emu->core->init(emu->core)) {
         fprintf(stderr, "Failed to init core\n");
         emu->core->deinit(emu->core);
@@ -376,6 +581,35 @@ GBAEmulator* gba_emulator_create(const char* rom_path, uint8_t player_id, int so
         free(emu);
         return NULL;
     }
+
+    /* Re-attach save/state dirs: loadROM sets dirs.base to the ROM
+       folder and drops the pre-init dirs. Attach the .sav/.ss dirs
+       now so autoload + states resolve there, not beside the ROM. */
+    {
+        char sav_dir[1024];
+        char ss_dir[1024];
+        const char* romdir_end = strrchr(rom_path, '/');
+        size_t romdir_len = romdir_end ? (size_t)(romdir_end - rom_path) : 0;
+        if (romdir_len > 0 && romdir_len < 1000) {
+            snprintf(sav_dir, sizeof(sav_dir), "%.*s/.sav", (int)romdir_len, rom_path);
+            snprintf(ss_dir, sizeof(ss_dir), "%.*s/.ss", (int)romdir_len, rom_path);
+            /* Attach .sav/.ss as the core's save/state dirs. The old
+               ROM-folder dirs are left open (leaked) on purpose:
+               closing them segfaults (dirs.base owns them). */
+            emu->core->dirs.save = VDirOpen(sav_dir);
+            emu->core->dirs.state = VDirOpen(ss_dir);
+            const char* fname = strrchr(rom_path, '/');
+            fname = fname ? fname + 1 : rom_path;
+            snprintf(emu->rwb_path, sizeof(emu->rwb_path), "%s/%s.rwb", ss_dir, fname);
+            fprintf(stderr, "[save dirs] save=%s state=%s\n", sav_dir, ss_dir);
+        } else {
+            const char* fname = strrchr(rom_path, '/');
+            fname = fname ? fname + 1 : rom_path;
+            snprintf(emu->rwb_path, sizeof(emu->rwb_path), "/tmp/%s.rwb", fname);
+        }
+    }
+    emu->resume_on_start = false;
+    emu->persistent_rewind = false;
 
     mCoreAutoloadSave(emu->core);
     emu->core->reset(emu->core);
@@ -449,14 +683,112 @@ void gba_emulator_flush_save(GBAEmulator* emu) {
     }
 }
 
+static void rewind_capture_snapshot(GBAEmulator* emu);
+
 void gba_emulator_reset_reload_save(GBAEmulator* emu) {
     if (!emu || !emu->core) return;
+    /* Preserve rewind history across Ctrl+R so accidental resets remain rewindable */
+    rewind_capture_snapshot(emu);
     mCoreAutoloadSave(emu->core);
     emu->core->reset(emu->core);
     gba_audio_clear();
     emu->audio_buf_count = 0;
+}
+
+void gba_emulator_set_persistence(GBAEmulator* emu, bool resume_on_start, bool persistent_rewind) {
+    if (!emu) return;
+    emu->resume_on_start = resume_on_start;
+    emu->persistent_rewind = persistent_rewind;
+}
+
+bool gba_emulator_save_resume_state(GBAEmulator* emu) {
+    if (!emu || !emu->core) return false;
+    return mCoreSaveState(emu->core, 0, 0);
+}
+
+bool gba_emulator_load_resume_state(GBAEmulator* emu) {
+    if (!emu || !emu->core) return false;
+    bool ok = mCoreLoadState(emu->core, 0, 0);
+    if (ok) {
+        gba_audio_clear();
+        emu->audio_buf_count = 0;
+    }
+    return ok;
+}
+
+bool gba_emulator_save_rewind_buffer(const GBAEmulator* emu) {
+    if (!emu || !emu->rwb_path[0]) return false;
+    if (!emu->rewind_ring || emu->rewind_max_slots <= 0 || emu->rewind_count <= 0) {
+        unlink(emu->rwb_path);
+        return true;
+    }
+    char tmp_path[1040];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", emu->rwb_path);
+    FILE* fp = fopen(tmp_path, "wb");
+    if (!fp) return false;
+
+    uint32_t hdr[3] = { 0x31425752u /* 'RWB1' */, (uint32_t)emu->rewind_count, (uint32_t)emu->rewind_interval_frames };
+    bool ok = fwrite(hdr, sizeof(hdr), 1, fp) == 1;
+    int start = (emu->rewind_head - emu->rewind_count + emu->rewind_max_slots) % emu->rewind_max_slots;
+    for (int i = 0; ok && i < emu->rewind_count; i++) {
+        int idx = (start + i) % emu->rewind_max_slots;
+        const struct RewindSlot* s = &emu->rewind_ring[idx];
+        uint32_t meta[2] = { (uint32_t)s->comp_size, (uint32_t)s->raw_size };
+        if (fwrite(meta, sizeof(meta), 1, fp) != 1) { ok = false; break; }
+        if (s->comp_size > 0 && s->data && fwrite(s->data, 1, s->comp_size, fp) != s->comp_size) {
+            ok = false;
+            break;
+        }
+    }
+    fclose(fp);
+    if (ok) {
+        rename(tmp_path, emu->rwb_path);
+    } else {
+        unlink(tmp_path);
+    }
+    return ok;
+}
+
+bool gba_emulator_load_rewind_buffer(GBAEmulator* emu) {
+    if (!emu || !emu->rwb_path[0] || !emu->rewind_ring || emu->rewind_max_slots <= 0) return false;
+    FILE* fp = fopen(emu->rwb_path, "rb");
+    if (!fp) return false;
+
+    uint32_t hdr[3] = {0};
+    if (fread(hdr, sizeof(hdr), 1, fp) != 1 || hdr[0] != 0x31425752u || hdr[1] == 0 || hdr[1] > 10800u) {
+        fclose(fp);
+        return false;
+    }
+
+    for (int i = 0; i < emu->rewind_max_slots; i++) {
+        free(emu->rewind_ring[i].data);
+        emu->rewind_ring[i].data = NULL;
+        emu->rewind_ring[i].comp_size = 0;
+        emu->rewind_ring[i].raw_size = 0;
+    }
     emu->rewind_head = 0;
     emu->rewind_count = 0;
+
+    uint32_t total = hdr[1];
+    for (uint32_t i = 0; i < total; i++) {
+        uint32_t meta[2] = {0};
+        if (fread(meta, sizeof(meta), 1, fp) != 1) break;
+        if (meta[0] == 0 || meta[0] > 4u * 1024u * 1024u || meta[1] == 0 || meta[1] > 8u * 1024u * 1024u) break;
+        uint8_t* buf = (uint8_t*)malloc(meta[0]);
+        if (!buf || fread(buf, 1, meta[0], fp) != meta[0]) {
+            free(buf);
+            break;
+        }
+        int idx = emu->rewind_head;
+        free(emu->rewind_ring[idx].data);
+        emu->rewind_ring[idx].data = buf;
+        emu->rewind_ring[idx].comp_size = meta[0];
+        emu->rewind_ring[idx].raw_size = meta[1];
+        emu->rewind_head = (idx + 1) % emu->rewind_max_slots;
+        if (emu->rewind_count < emu->rewind_max_slots) emu->rewind_count++;
+    }
+    fclose(fp);
+    return emu->rewind_count > 0;
 }
 
 void gba_emulator_destroy(GBAEmulator* emu) {
@@ -471,6 +803,9 @@ void gba_emulator_destroy(GBAEmulator* emu) {
 
     if (emu->core) {
         mCoreSaveState(emu->core, 0, 0);
+        if (emu->persistent_rewind) {
+            gba_emulator_save_rewind_buffer(emu);
+        }
         emu->core->unloadROM(emu->core);
         emu->core->deinit(emu->core);
     }
@@ -564,8 +899,44 @@ float gba_emulator_get_rewind_fill(const GBAEmulator* emu) {
 void gba_emulator_step_frame(GBAEmulator* emu) {
     if (!emu || !emu->core) return;
 
-    /* Skip frame if paused (for MP save/load sync) */
+    if (emu->socket_fd >= 0) {
+        gba_emulator_process_network(emu);
+    }
+
+    /* Skip frame if paused (for MP menu/save/load sync) */
     if (emu->is_paused) return;
+
+    if (emu->socket_fd >= 0) {
+        if (emu->player_id == 0) {
+            /* MyBoy lockstep: keep Host within 1 frame during SIO transfers (or 2 frames outside SIO)
+             * so FF/normal speed never outruns Guest or breaks SIO VBlank timing. */
+            bool sio_multi = emu->gba && ((emu->gba->sio.siocnt & 0x3000) == 0x2000);
+            int32_t max_lead = sio_multi ? 1 : 2;
+            for (int w = 0; w < 20 && emu->socket_fd >= 0 && (int32_t)(emu->frame_id - emu->remote_frame_id) > max_lead; w++) {
+                struct pollfd pfd = { .fd = emu->socket_fd, .events = POLLIN, .revents = 0 };
+                if (poll(&pfd, 1, 2) > 0) {
+                    gba_emulator_process_network(emu);
+                } else {
+                    gba_emulator_process_network(emu);
+                }
+            }
+            if (emu->socket_fd >= 0 && (int32_t)(emu->frame_id - emu->remote_frame_id) > max_lead) {
+                return;
+            }
+        } else {
+            /* Guest never advances past Host's lockstep frame counter */
+            for (int w = 0; w < 10 && emu->socket_fd >= 0 && (int32_t)(emu->frame_id - emu->remote_frame_id) >= 1; w++) {
+                struct pollfd pfd = { .fd = emu->socket_fd, .events = POLLIN, .revents = 0 };
+                if (poll(&pfd, 1, 1) > 0) {
+                    gba_emulator_process_network(emu);
+                }
+                if (emu->is_paused) return;
+            }
+            if (emu->socket_fd >= 0 && (int32_t)(emu->frame_id - emu->remote_frame_id) >= 1) {
+                return;
+            }
+        }
+    }
 
     bool turbo_on = gba_turbo_is_active(&emu->turbo);
     if (emu->gba) emu->gba->video.frameskip = 0; /* pacing is the deadline only (no double-count) */
@@ -586,6 +957,28 @@ void gba_emulator_step_frame(GBAEmulator* emu) {
         gba_emulator_process_network(emu);
     }
     emu->core->runFrame(emu->core);
+    emu->frame_id++;
+
+    if (emu->socket_fd >= 0) {
+        if (emu->player_id == 0) {
+            GBAPacketFrameSync fs;
+            memset(&fs, 0, sizeof(fs));
+            fs.frame_id = emu->frame_id;
+            fs.is_turbo = gba_turbo_is_active(&emu->turbo) ? 1 : 0;
+            fs.multiplier = emu->turbo.multiplier;
+            fs.is_paused = emu->is_paused ? 1 : 0;
+            fs.flags = (emu->gba && (emu->gba->sio.siocnt & 0x3000) == 0x2000) ? 1 : 0;
+            gba_link_send_packet(emu->socket_fd, PKT_FRAME_SYNC, 0, &fs, sizeof(fs));
+        } else {
+            GBAPacketFrameAck ack;
+            memset(&ack, 0, sizeof(ack));
+            ack.frame_id = emu->frame_id;
+            ack.local_send_data = emu->local_send_data;
+            ack.siocnt = emu->gba ? emu->gba->sio.siocnt : 0;
+            ack.ready = 1;
+            gba_link_send_packet(emu->socket_fd, PKT_FRAME_ACK, emu->player_id, &ack, sizeof(ack));
+        }
+    }
 
     /* Flush any pending batched audio samples */
     if (emu->audio_buf_count > 0) {
@@ -629,6 +1022,11 @@ GBATurboCoordinator* gba_emulator_get_turbo(GBAEmulator* emu) {
     return emu ? &emu->turbo : NULL;
 }
 
+void* gba_emulator_get_gba(const GBAEmulator* emu) {
+    if (!emu) return NULL;
+    return emu->gba;
+}
+
 const char* gba_emulator_get_title(const GBAEmulator* emu) {
     return emu ? emu->title : "Unknown";
 }
@@ -637,8 +1035,85 @@ uint32_t gba_emulator_get_crc32(const GBAEmulator* emu) {
     return emu ? emu->crc32 : 0;
 }
 
+static bool wait_for_pause_ack(GBAEmulator* emu, int timeout_ms) {
+    if (!emu || emu->socket_fd < 0 || emu->player_id != 0) return true;
+    emu->pause_ack_received = false;
+    for (int i = 0; i < timeout_ms && !emu->pause_ack_received && emu->socket_fd >= 0; i++) {
+        gba_emulator_process_network(emu);
+        if (emu->pause_ack_received || emu->socket_fd < 0) break;
+        struct pollfd pfd = { .fd = emu->socket_fd, .events = POLLIN, .revents = 0 };
+        poll(&pfd, 1, 1);
+    }
+    return emu->pause_ack_received;
+}
+
+static bool wait_for_state_ack(GBAEmulator* emu, int timeout_ms) {
+    if (!emu || emu->socket_fd < 0 || emu->player_id != 0) return true;
+    emu->state_ack_received = false;
+    for (int i = 0; i < timeout_ms && !emu->state_ack_received && emu->socket_fd >= 0; i++) {
+        gba_emulator_process_network(emu);
+        if (emu->state_ack_received || emu->socket_fd < 0) break;
+        struct pollfd pfd = { .fd = emu->socket_fd, .events = POLLIN, .revents = 0 };
+        poll(&pfd, 1, 1);
+    }
+    return emu->state_ack_received;
+}
+
+static bool sync_state_with_guest(GBAEmulator* emu, int slot, bool is_load, int save_slot_target) {
+    if (!emu || !emu->core || slot < 1 || slot > 9) return false;
+    if (emu->socket_fd < 0 || emu->player_id != 0) return false;
+
+    bool prev_paused = emu->is_paused;
+    emu->is_paused = true;
+    GBAPacketPauseSync pausePkt = { .is_paused = 1, .frame_id = emu->frame_id };
+    gba_link_send_packet(emu->socket_fd, PKT_PAUSE_SYNC, 0, &pausePkt, sizeof(pausePkt));
+    wait_for_pause_ack(emu, 120);
+
+    bool ok = true;
+    if (is_load) {
+        ok = mCoreLoadState(emu->core, save_slot_target, 0);
+        if (ok) {
+            emu->transfer_counter = 0;
+            sync_sio_registers(emu, true);
+            gba_audio_clear();
+            emu->audio_buf_count = 0;
+        }
+    } else {
+        ok = mCoreSaveState(emu->core, save_slot_target, 0);
+    }
+
+    if (ok && emu->socket_fd >= 0) {
+        GBALinkPacketType ptype = is_load ? PKT_LOAD_STATE : PKT_SAVE_STATE;
+        GBAPacketSaveState pkt;
+        memset(&pkt, 0, sizeof(pkt));
+        pkt.slot = (uint32_t)save_slot_target;
+        pkt.frame_id = emu->frame_id;
+        pkt.transfer_counter = emu->transfer_counter;
+        gba_link_send_packet(emu->socket_fd, ptype, 0, &pkt, sizeof(pkt));
+        wait_for_state_ack(emu, 500);
+    }
+
+    if (is_load && ok) {
+        emu->remote_frame_id = emu->frame_id;
+        emu->core->runFrame(emu->core);
+    }
+
+    emu->is_paused = prev_paused;
+    if (!prev_paused && emu->socket_fd >= 0) {
+        GBAPacketPauseSync resumePkt = { .is_paused = 0, .frame_id = emu->frame_id };
+        gba_link_send_packet(emu->socket_fd, PKT_PAUSE_SYNC, 0, &resumePkt, sizeof(resumePkt));
+    }
+    return ok;
+}
+
 bool gba_emulator_save_state(GBAEmulator* emu, int slot) {
     if (!emu || !emu->core || slot < 1 || slot > 9) return false;
+    if (emu->socket_fd >= 0) {
+        if (emu->player_id != 0) return false; /* Host only in link mode */
+        bool ok = sync_state_with_guest(emu, slot, false, slot);
+        if (ok) emu->undo_op = 2;
+        return ok;
+    }
     /* Back up existing slot contents for Ctrl+Z undo */
     free(emu->undo_buf);
     emu->undo_buf = NULL;
@@ -670,6 +1145,10 @@ bool gba_emulator_save_state(GBAEmulator* emu, int slot) {
 
 bool gba_emulator_load_state(GBAEmulator* emu, int slot) {
     if (!emu || !emu->core || slot < 1 || slot > 9) return false;
+    if (emu->socket_fd >= 0) {
+        if (emu->player_id != 0) return false; /* Host only in link mode */
+        return sync_state_with_guest(emu, slot, true, slot);
+    }
     /* Snapshot current RAM before loading for Ctrl+Z undo */
     uint8_t* pre_buf = NULL;
     size_t pre_sz = 0;
@@ -710,107 +1189,11 @@ bool gba_emulator_load_state(GBAEmulator* emu, int slot) {
 
 /* Multiplayer Save/Load - Host only, uses dedicated slots 10-18 */
 bool gba_emulator_save_multiplayer_state(GBAEmulator* emu, int slot) {
-    if (!emu || !emu->core || slot < 1 || slot > 9) return false;
-    if (emu->socket_fd < 0 || emu->player_id != 0) return false; // Host only
-
-    int mpSlot = slot + 9; // Map to slots 10-18
-
-    /* Broadcast pause to guest FIRST so they pause before saving */
-    GBAPacketPauseSync pausePkt = { .is_paused = 1 };
-    gba_link_send_packet(emu->socket_fd, PKT_PAUSE_SYNC, emu->player_id, &pausePkt, sizeof(pausePkt));
-    usleep(5000); // Give guest time to process
-
-    /* Serialize save state to memory */
-    struct VFile* vf = VFileMemChunk(NULL, 0);
-    if (!vf) return false;
-
-    bool ok = false;
-    if (mCoreSaveStateNamed(emu->core, vf, 0)) {
-        size_t sz = vf->size(vf);
-        if (sz > 0) {
-            uint8_t* raw = (uint8_t*)malloc(sz);
-            if (raw) {
-                vf->seek(vf, 0, SEEK_SET);
-                if (vf->read(vf, raw, sz) == (ssize_t)sz) {
-                    uLongf compBound = compressBound((uLong)sz);
-                    uint8_t* comp = (uint8_t*)malloc(compBound);
-                    if (comp && compress2(comp, &compBound, raw, (uLong)sz, Z_BEST_SPEED) == Z_OK) {
-                        /* Broadcast to guest */
-                        GBAPacketSaveState pkt;
-                        pkt.slot = (uint32_t)slot;
-                        pkt.crc32 = gba_link_crc32(comp, compBound);
-                        pkt.data_size = (uint32_t)compBound;
-                        pkt.raw_size = (uint32_t)sz;
-
-                        if (gba_link_send_state_blob(emu->socket_fd, PKT_SAVE_STATE, emu->player_id, &pkt, sizeof(pkt), comp, compBound) == 0) {
-                            /* Save locally */
-                            ok = mCoreSaveState(emu->core, mpSlot, 0);
-                        }
-                    }
-                    if (comp) free(comp);
-                }
-                free(raw);
-            }
-        }
-    }
-    vf->close(vf);
-
-    /* Resume emulation */
-    GBAPacketPauseSync resumePkt = { .is_paused = 0 };
-    gba_link_send_packet(emu->socket_fd, PKT_PAUSE_SYNC, emu->player_id, &resumePkt, sizeof(resumePkt));
-
-    return ok;
+    return sync_state_with_guest(emu, slot, false, slot + 9);
 }
 
 bool gba_emulator_load_multiplayer_state(GBAEmulator* emu, int slot) {
-    if (!emu || !emu->core || slot < 1 || slot > 9) return false;
-    if (emu->socket_fd < 0 || emu->player_id != 0) return false; // Host only
-
-    int mpSlot = slot + 9; // Map to slots 10-18
-
-    /* Broadcast pause to guest FIRST so they pause before loading */
-    GBAPacketPauseSync pausePkt = { .is_paused = 1 };
-    gba_link_send_packet(emu->socket_fd, PKT_PAUSE_SYNC, emu->player_id, &pausePkt, sizeof(pausePkt));
-    usleep(5000); // Give guest time to process
-
-    /* Load locally first */
-    bool ok = mCoreLoadState(emu->core, mpSlot, 0);
-
-    /* Broadcast load state to guest */
-    if (ok && emu->socket_fd >= 0) {
-        struct VFile* vf = VFileMemChunk(NULL, 0);
-        if (vf && mCoreSaveStateNamed(emu->core, vf, 0)) {
-            size_t sz = vf->size(vf);
-            if (sz > 0) {
-                uint8_t* raw = (uint8_t*)malloc(sz);
-                if (raw) {
-                    vf->seek(vf, 0, SEEK_SET);
-                    if (vf->read(vf, raw, sz) == (ssize_t)sz) {
-                        uLongf compBound = compressBound((uLong)sz);
-                        uint8_t* comp = (uint8_t*)malloc(compBound);
-                        if (comp && compress2(comp, &compBound, raw, (uLong)sz, Z_BEST_SPEED) == Z_OK) {
-                            GBAPacketLoadState pkt;
-                            pkt.slot = (uint32_t)slot;
-                            pkt.crc32 = gba_link_crc32(comp, compBound);
-                            pkt.data_size = (uint32_t)compBound;
-                            pkt.raw_size = (uint32_t)sz;
-
-                            gba_link_send_state_blob(emu->socket_fd, PKT_LOAD_STATE, emu->player_id, &pkt, sizeof(pkt), comp, compBound);
-                        }
-                        if (comp) free(comp);
-                    }
-                    free(raw);
-                }
-            }
-        }
-        if (vf) vf->close(vf);
-    }
-
-    /* Resume emulation */
-    GBAPacketPauseSync resumePkt = { .is_paused = 0 };
-    gba_link_send_packet(emu->socket_fd, PKT_PAUSE_SYNC, emu->player_id, &resumePkt, sizeof(resumePkt));
-
-    return ok;
+    return sync_state_with_guest(emu, slot, true, slot + 9);
 }
 
 int gba_emulator_undo_last_state_op(GBAEmulator* emu) {
@@ -864,32 +1247,31 @@ void gba_emulator_set_network(GBAEmulator* emu, int socket_fd, uint8_t player_id
     emu->socket_fd = socket_fd;
     emu->player_id = player_id;
     emu->transfer_counter = 0;
+    emu->frame_id = 0;
+    emu->remote_frame_id = 0;
+    emu->is_paused = false;
     gba_turbo_init(&emu->turbo, player_id, emu->turbo.multiplier);
     gba_turbo_set_callback(&emu->turbo, on_turbo_changed_cb, emu);
 
     if (socket_fd >= 0) {
-        /* Enable TCP_NODELAY and SO_NOSIGPIPE for sub-millisecond packet transmission */
         gba_link_configure_socket(socket_fd);
     }
 
     if (emu->gba) {
-        /* Set player ID in REG_SIOCNT:
-           Bits 4-5: 00 = Master (Player 1), 01 = Slave 1 (Player 2)
-           Bit 2: Slave flag, Bit 3: Ready/SD flag */
-        uint16_t siocnt = emu->gba->memory.io[REG_SIOCNT >> 1];
-        siocnt = (siocnt & ~0x003C) | ((player_id & 0x03) << 4);
-        if (socket_fd >= 0) {
-            siocnt |= 0x0008;
-            if (player_id != 0) siocnt |= 0x0004;
-        }
-        siocnt &= ~0x00C0; /* Clear error and start bits */
-        emu->gba->memory.io[REG_SIOCNT >> 1] = siocnt;
-
-        /* Reset Multi-play data registers */
+        sync_sio_registers(emu, true);
         emu->gba->memory.io[REG_SIOMULTI0 >> 1] = 0xFFFF;
         emu->gba->memory.io[REG_SIOMULTI1 >> 1] = 0xFFFF;
         emu->gba->memory.io[REG_SIOMULTI2 >> 1] = 0xFFFF;
         emu->gba->memory.io[REG_SIOMULTI3 >> 1] = 0xFFFF;
+    }
+
+    if (socket_fd >= 0 && player_id != 0) {
+        GBAPacketHandshake hs;
+        memset(&hs, 0, sizeof(hs));
+        snprintf(hs.game_title, sizeof(hs.game_title), "%s", emu->title[0] ? emu->title : "GBA");
+        hs.requested_slot = player_id;
+        hs.protocol_version = 2;
+        gba_link_send_packet(socket_fd, PKT_HANDSHAKE, player_id, &hs, sizeof(hs));
     }
 }
 
@@ -902,12 +1284,15 @@ void gba_emulator_disconnect_network(GBAEmulator* emu) {
     }
     emu->player_id = 0;
     emu->transfer_counter = 0;
+    emu->frame_id = 0;
+    emu->remote_frame_id = 0;
+    emu->is_paused = false;
     gba_turbo_init(&emu->turbo, 0, emu->turbo.multiplier);
     gba_turbo_set_callback(&emu->turbo, on_turbo_changed_cb, emu);
 
     if (emu->gba) {
-        /* Reset back to Single Player / Master ID 0 */
-        emu->gba->memory.io[REG_SIOCNT >> 1] &= ~0x0030;
+        emu->gba->sio.siocnt &= ~0x0034;
+        emu->gba->memory.io[REG_SIOCNT >> 1] = emu->gba->sio.siocnt;
         emu->gba->memory.io[REG_SIOMULTI0 >> 1] = 0xFFFF;
         emu->gba->memory.io[REG_SIOMULTI1 >> 1] = 0xFFFF;
         emu->gba->memory.io[REG_SIOMULTI2 >> 1] = 0xFFFF;
@@ -917,4 +1302,17 @@ void gba_emulator_disconnect_network(GBAEmulator* emu) {
 
 int gba_emulator_get_socket(const GBAEmulator* emu) {
     return emu ? emu->socket_fd : -1;
+}
+
+uint8_t gba_emulator_get_player_id(const GBAEmulator* emu) {
+    return emu ? emu->player_id : 0;
+}
+
+void gba_emulator_set_paused(GBAEmulator* emu, bool paused) {
+    if (!emu || emu->is_paused == paused) return;
+    emu->is_paused = paused;
+    if (emu->socket_fd >= 0 && emu->player_id == 0) {
+        GBAPacketPauseSync pkt = { .is_paused = paused ? 1 : 0, .frame_id = emu->frame_id };
+        gba_link_send_packet(emu->socket_fd, PKT_PAUSE_SYNC, 0, &pkt, sizeof(pkt));
+    }
 }

@@ -4,6 +4,7 @@
 #include "hud.h"
 #include "config.h"
 #include "browser.h"
+#include "companion.h"
 #include "../../core/link_protocol.h"
 
 #include <SDL2/SDL.h>
@@ -19,6 +20,9 @@
 #include <fcntl.h>
 #include <time.h>
 #include <sys/time.h>
+#include <netdb.h>
+#include <poll.h>
+#include <errno.h>
 
 #include <mgba/internal/gba/input.h>
 
@@ -71,8 +75,17 @@ static SDL_Keycode* config_key_slot(GBAConfig* cfg, int idx) {
         case 13: return &cfg->key_hud;
         case 14: return &cfg->key_spam_mod;
         case 15: return &cfg->key_hold_spam;
+        case 16: return &cfg->key_rewind_slower;
+        case 17: return &cfg->key_rewind_faster;
         default: return NULL;
     }
+}
+
+static const char* rewind_speed_label(int sp) {
+    static const char* const labels[] = { "0.5x", "1x", "2x", "4x", "8x" };
+    int idx = sp - 1;
+    if (idx < 0 || idx > 4) idx = 1;
+    return labels[idx];
 }
 
 static bool is_spam_mod_held(const GBAConfig* cfg) {
@@ -88,13 +101,13 @@ static bool is_hold_spam_active(const GBAConfig* cfg) {
 }
 
 static void sync_hud_controls(GBAHUDState* hud, GBAConfig* cfg) {
-    static const char* names[16] = {
+    static const char* names[18] = {
         "D-Pad Up", "D-Pad Down", "D-Pad Left", "D-Pad Right",
         "Button A", "Button B", "Shoulder L", "Shoulder R",
         "Start", "Select", "Speed Toggle", "Quick Save", "Quick Load", "Overlay Toggle",
-        "Spam Toggle", "Hold Spam"
+        "Spam Toggle", "Hold Spam", "Rewind Slower", "Rewind Faster"
     };
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 18; i++) {
         hud->control_names[i] = names[i];
         SDL_Keycode* ptr = config_key_slot(cfg, i);
         const char* kn = ptr ? SDL_GetKeyName(*ptr) : "";
@@ -333,13 +346,29 @@ int main(int argc, char** argv) {
         turbo->multiplier = turbo_mult;
     }
 
+    GBACompanion companion;
+    gba_companion_init(&companion);
+
     GBAHUDState hud;
     gba_hud_init(&hud);
     hud.rewind_minutes = config.rewind_minutes;
     hud.rewind_interval_frames = config.rewind_interval_frames;
+    hud.rewind_speed = config.rewind_speed;
     hud.save_interval_sec = config.save_interval_sec;
+    hud.resume_on_start = config.resume_on_start;
+    hud.persistent_rewind = config.persistent_rewind;
     sync_hud_controls(&hud, &config);
     gba_emulator_configure_rewind(emu, config.rewind_minutes, config.rewind_interval_frames);
+    gba_emulator_set_persistence(emu, config.resume_on_start, config.persistent_rewind);
+    if (!is_multiplayer) {
+        if (config.resume_on_start && gba_emulator_load_resume_state(emu)) {
+            gba_hud_show_toast(&hud, "[RESUMED LAST SESSION]", (SDL_Color){ 166, 227, 161, 255 }, 1800);
+        }
+        if (config.persistent_rewind) {
+            gba_emulator_load_rewind_buffer(emu);
+        }
+    }
+    bool prev_menu_open = false;
 
     if (is_multiplayer) {
         if (is_host) {
@@ -401,6 +430,21 @@ int main(int argc, char** argv) {
             }
         }
 
+        /* Keep HUD and local socket state in sync when the core drops a link
+           (peer disconnect, EOF, or send/recv error). */
+        if (socket_fd >= 0 && gba_emulator_get_socket(emu) < 0) {
+            socket_fd = -1;
+            hud.connected = false;
+            if (hud.player_id == 0 && listen_fd >= 0) {
+                hud.net_mode = GBA_NET_HOSTING;
+                gba_hud_show_toast(&hud, "[PEER DISCONNECTED - WAITING FOR PEER]", (SDL_Color){ 249, 226, 175, 255 }, 2200);
+            } else {
+                hud.net_mode = GBA_NET_SINGLE_PLAYER;
+                hud.player_id = 0;
+                gba_hud_show_toast(&hud, "[LINK LOST - SINGLE PLAYER]", (SDL_Color){ 243, 139, 168, 255 }, 2200);
+            }
+        }
+
         if (!headless) {
             SDL_Event ev;
             while (SDL_PollEvent(&ev)) {
@@ -435,9 +479,9 @@ int main(int argc, char** argv) {
                                 if (k == SDLK_ESCAPE) {
                                     hud.controls_open = false;
                                 } else if (k == SDLK_UP || k == SDLK_w) {
-                                    hud.controls_selected = (hud.controls_selected - 1 + 16) % 16;
+                                    hud.controls_selected = (hud.controls_selected - 1 + 18) % 18;
                                 } else if (k == SDLK_DOWN || k == SDLK_s) {
-                                    hud.controls_selected = (hud.controls_selected + 1) % 16;
+                                    hud.controls_selected = (hud.controls_selected + 1) % 18;
                                 } else if (k == SDLK_RETURN || k == SDLK_SPACE) {
                                     hud.controls_waiting_key = true;
                                 }
@@ -489,6 +533,10 @@ int main(int argc, char** argv) {
                                 hud.rewind_interval_frames = config.rewind_interval_frames;
                                 gba_emulator_configure_rewind(emu, config.rewind_minutes, config.rewind_interval_frames);
                                 gba_config_save_file(&config, gba_config_get_default_path());
+                            } else if (hud.menu_selected == MENU_REWIND_SPEED) {
+                                config.rewind_speed = (config.rewind_speed > 1) ? config.rewind_speed - 1 : 5;
+                                hud.rewind_speed = config.rewind_speed;
+                                gba_config_save_file(&config, gba_config_get_default_path());
                             } else if (hud.menu_selected == MENU_SAVE_INTERVAL) {
                                 static const int sints[] = {0, 5, 10, 30, 60};
                                 int idx = 1;
@@ -496,6 +544,16 @@ int main(int argc, char** argv) {
                                 idx = (idx + 4) % 5;
                                 config.save_interval_sec = sints[idx];
                                 hud.save_interval_sec = config.save_interval_sec;
+                                gba_config_save_file(&config, gba_config_get_default_path());
+                            } else if (hud.menu_selected == MENU_RESUME_ON_START) {
+                                config.resume_on_start = !config.resume_on_start;
+                                hud.resume_on_start = config.resume_on_start;
+                                gba_emulator_set_persistence(emu, config.resume_on_start, config.persistent_rewind);
+                                gba_config_save_file(&config, gba_config_get_default_path());
+                            } else if (hud.menu_selected == MENU_PERSISTENT_REWIND) {
+                                config.persistent_rewind = !config.persistent_rewind;
+                                hud.persistent_rewind = config.persistent_rewind;
+                                gba_emulator_set_persistence(emu, config.resume_on_start, config.persistent_rewind);
                                 gba_config_save_file(&config, gba_config_get_default_path());
                             }
                         } else if (k == SDLK_RIGHT || k == SDLK_d) {
@@ -537,6 +595,10 @@ int main(int argc, char** argv) {
                                 hud.rewind_interval_frames = config.rewind_interval_frames;
                                 gba_emulator_configure_rewind(emu, config.rewind_minutes, config.rewind_interval_frames);
                                 gba_config_save_file(&config, gba_config_get_default_path());
+                            } else if (hud.menu_selected == MENU_REWIND_SPEED) {
+                                config.rewind_speed = (config.rewind_speed < 5) ? config.rewind_speed + 1 : 1;
+                                hud.rewind_speed = config.rewind_speed;
+                                gba_config_save_file(&config, gba_config_get_default_path());
                             } else if (hud.menu_selected == MENU_SAVE_INTERVAL) {
                                 static const int sints[] = {0, 5, 10, 30, 60};
                                 int idx = 1;
@@ -544,6 +606,16 @@ int main(int argc, char** argv) {
                                 idx = (idx + 1) % 5;
                                 config.save_interval_sec = sints[idx];
                                 hud.save_interval_sec = config.save_interval_sec;
+                                gba_config_save_file(&config, gba_config_get_default_path());
+                            } else if (hud.menu_selected == MENU_RESUME_ON_START) {
+                                config.resume_on_start = !config.resume_on_start;
+                                hud.resume_on_start = config.resume_on_start;
+                                gba_emulator_set_persistence(emu, config.resume_on_start, config.persistent_rewind);
+                                gba_config_save_file(&config, gba_config_get_default_path());
+                            } else if (hud.menu_selected == MENU_PERSISTENT_REWIND) {
+                                config.persistent_rewind = !config.persistent_rewind;
+                                hud.persistent_rewind = config.persistent_rewind;
+                                gba_emulator_set_persistence(emu, config.resume_on_start, config.persistent_rewind);
                                 gba_config_save_file(&config, gba_config_get_default_path());
                             }
                         } else if (k == SDLK_RETURN || k == SDLK_SPACE) {
@@ -621,27 +693,44 @@ int main(int argc, char** argv) {
                                             }
                                         }
                                         if (target_ip[0] != '\0' && strcmp(target_ip, "192.168.1.") != 0) {
-                                            int sfd = socket(AF_INET, SOCK_STREAM, 0);
-                                            if (sfd >= 0) {
-                                                gba_link_configure_socket(sfd);
-
-                                                struct sockaddr_in saddr;
-                                                memset(&saddr, 0, sizeof(saddr));
-                                                saddr.sin_family = AF_INET;
-                                                saddr.sin_port = htons(target_port);
-                                                inet_pton(AF_INET, target_ip, &saddr.sin_addr);
-                                                if (connect(sfd, (struct sockaddr*)&saddr, sizeof(saddr)) == 0) {
-                                                    socket_fd = sfd;
-                                                    hud.net_mode = GBA_NET_CONNECTED;
-                                                    hud.connected = true;
-                                                    hud.player_id = 1;
-                                                    snprintf(hud.remote_ip, sizeof(hud.remote_ip), "%s", target_ip);
-                                                    gba_emulator_set_network(emu, socket_fd, 1);
-                                                    gba_hud_show_toast(&hud, "[CONNECTED TO HOST - LINK ACTIVE!]", (SDL_Color){166, 227, 161, 255}, 2500);
-                                                } else {
-                                                    close(sfd);
-                                                    gba_hud_show_toast(&hud, "[FAILED TO CONNECT]", (SDL_Color){243, 139, 168, 255}, 2500);
+                                            char port_str[16];
+                                            snprintf(port_str, sizeof(port_str), "%u", target_port);
+                                            struct addrinfo hints, *res = NULL;
+                                            memset(&hints, 0, sizeof(hints));
+                                            hints.ai_family = AF_INET;
+                                            hints.ai_socktype = SOCK_STREAM;
+                                            int sfd = -1;
+                                            if (getaddrinfo(target_ip, port_str, &hints, &res) == 0 && res) {
+                                                sfd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+                                                if (sfd >= 0) {
+                                                    int fl = fcntl(sfd, F_GETFL, 0);
+                                                    if (fl >= 0) fcntl(sfd, F_SETFL, fl | O_NONBLOCK);
+                                                    int cr = connect(sfd, res->ai_addr, res->ai_addrlen);
+                                                    bool conn_ok = (cr == 0);
+                                                    if (!conn_ok && errno == EINPROGRESS) {
+                                                        struct pollfd pfd = { .fd = sfd, .events = POLLOUT, .revents = 0 };
+                                                        if (poll(&pfd, 1, 2500) > 0) {
+                                                            int soerr = 0;
+                                                            socklen_t slen = sizeof(soerr);
+                                                            if (getsockopt(sfd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0 && soerr == 0) {
+                                                                conn_ok = true;
+                                                            }
+                                                        }
+                                                    }
+                                                    if (conn_ok) {
+                                                        socket_fd = sfd;
+                                                        hud.net_mode = GBA_NET_CONNECTED;
+                                                        hud.connected = true;
+                                                        hud.player_id = 1;
+                                                        snprintf(hud.remote_ip, sizeof(hud.remote_ip), "%s", target_ip);
+                                                        gba_emulator_set_network(emu, socket_fd, 1);
+                                                        gba_hud_show_toast(&hud, "[CONNECTED TO HOST - LINK ACTIVE!]", (SDL_Color){166, 227, 161, 255}, 2500);
+                                                    } else {
+                                                        close(sfd);
+                                                        gba_hud_show_toast(&hud, "[FAILED TO CONNECT]", (SDL_Color){243, 139, 168, 255}, 2500);
+                                                    }
                                                 }
+                                                freeaddrinfo(res);
                                             }
                                         }
                                         hud.menu_open = false;
@@ -678,6 +767,16 @@ int main(int argc, char** argv) {
                                         gba_turbo_set_local(turbo, true);
                                     }
                                 }
+                            } else if (hud.menu_selected == MENU_RESUME_ON_START) {
+                                config.resume_on_start = !config.resume_on_start;
+                                hud.resume_on_start = config.resume_on_start;
+                                gba_emulator_set_persistence(emu, config.resume_on_start, config.persistent_rewind);
+                                gba_config_save_file(&config, gba_config_get_default_path());
+                            } else if (hud.menu_selected == MENU_PERSISTENT_REWIND) {
+                                config.persistent_rewind = !config.persistent_rewind;
+                                hud.persistent_rewind = config.persistent_rewind;
+                                gba_emulator_set_persistence(emu, config.resume_on_start, config.persistent_rewind);
+                                gba_config_save_file(&config, gba_config_get_default_path());
                             } else if (hud.menu_selected == MENU_CONTROLS) {
                                 sync_hud_controls(&hud, &config);
                                 hud.controls_open = true;
@@ -697,6 +796,16 @@ int main(int argc, char** argv) {
                         } else if (b == SDL_CONTROLLER_BUTTON_A) {
                             if (hud.menu_selected == MENU_RESUME) {
                                 hud.menu_open = false;
+                            } else if (hud.menu_selected == MENU_RESUME_ON_START) {
+                                config.resume_on_start = !config.resume_on_start;
+                                hud.resume_on_start = config.resume_on_start;
+                                gba_emulator_set_persistence(emu, config.resume_on_start, config.persistent_rewind);
+                                gba_config_save_file(&config, gba_config_get_default_path());
+                            } else if (hud.menu_selected == MENU_PERSISTENT_REWIND) {
+                                config.persistent_rewind = !config.persistent_rewind;
+                                hud.persistent_rewind = config.persistent_rewind;
+                                gba_emulator_set_persistence(emu, config.resume_on_start, config.persistent_rewind);
+                                gba_config_save_file(&config, gba_config_get_default_path());
                             } else if (hud.menu_selected == MENU_CONTROLS) {
                                 sync_hud_controls(&hud, &config);
                                 hud.controls_open = true;
@@ -736,40 +845,6 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
-                    /* 1-9 & Q: Save State (Host or Single Player only) */
-                    else if (down && ((k >= SDLK_1 && k <= SDLK_9) || k == config.key_quicksave)) {
-                        if (is_client_locked(&hud)) {
-                            gba_hud_show_toast(&hud, "[SAVE: HOST ONLY IN LINK MODE]", (SDL_Color){ 243, 139, 168, 255 }, 2000);
-                        } else {
-                            int slot = (k == config.key_quicksave) ? 1 : (k - SDLK_1 + 1);
-                            bool ok = gba_emulator_save_state(emu, slot);
-                            char msg[64];
-                            if (ok) {
-                                snprintf(msg, sizeof(msg), "[Save slot %d]", slot);
-                                gba_hud_show_toast(&hud, msg, (SDL_Color){ 166, 227, 161, 255 }, 2000);
-                            } else {
-                                snprintf(msg, sizeof(msg), "[Save slot %d failed]", slot);
-                                gba_hud_show_toast(&hud, msg, (SDL_Color){ 243, 139, 168, 255 }, 2000);
-                            }
-                        }
-                    }
-                    /* F1-F9 & E: Load State (Host or Single Player only) */
-                    else if (down && ((k >= SDLK_F1 && k <= SDLK_F9) || k == config.key_quickload)) {
-                        if (is_client_locked(&hud)) {
-                            gba_hud_show_toast(&hud, "[LOAD: HOST ONLY IN LINK MODE]", (SDL_Color){ 243, 139, 168, 255 }, 2000);
-                        } else {
-                            int slot = (k == config.key_quickload) ? 1 : (k - SDLK_F1 + 1);
-                            bool ok = gba_emulator_load_state(emu, slot);
-                            char msg[64];
-                            if (ok) {
-                                snprintf(msg, sizeof(msg), "[Load slot %d]", slot);
-                                gba_hud_show_toast(&hud, msg, (SDL_Color){ 148, 226, 213, 255 }, 2000);
-                            } else {
-                                snprintf(msg, sizeof(msg), "[Slot %d empty]", slot);
-                                gba_hud_show_toast(&hud, msg, (SDL_Color){ 243, 139, 168, 255 }, 2000);
-                            }
-                        }
-                    }
                     /* Ctrl+1..9: Multiplayer Save State (Host only, dedicated MP slots) */
                     else if (down && (ev.key.keysym.mod & KMOD_CTRL) && k >= SDLK_1 && k <= SDLK_9) {
                         if (hud.net_mode != GBA_NET_CONNECTED || hud.player_id != 0) {
@@ -800,6 +875,40 @@ int main(int argc, char** argv) {
                                 gba_hud_show_toast(&hud, msg, (SDL_Color){ 148, 226, 213, 255 }, 2000);
                             } else {
                                 snprintf(msg, sizeof(msg), "[MP Slot %d empty]", slot);
+                                gba_hud_show_toast(&hud, msg, (SDL_Color){ 243, 139, 168, 255 }, 2000);
+                            }
+                        }
+                    }
+                    /* 1-9 & Q: Save State (Host or Single Player only; auto-synced when linked) */
+                    else if (down && ((k >= SDLK_1 && k <= SDLK_9 && !(ev.key.keysym.mod & KMOD_CTRL)) || k == config.key_quicksave)) {
+                        if (is_client_locked(&hud)) {
+                            gba_hud_show_toast(&hud, "[SAVE: HOST ONLY IN LINK MODE]", (SDL_Color){ 243, 139, 168, 255 }, 2000);
+                        } else {
+                            int slot = (k == config.key_quicksave) ? 1 : (k - SDLK_1 + 1);
+                            bool ok = gba_emulator_save_state(emu, slot);
+                            char msg[64];
+                            if (ok) {
+                                snprintf(msg, sizeof(msg), hud.net_mode == GBA_NET_CONNECTED ? "[Save slot %d synced]" : "[Save slot %d]", slot);
+                                gba_hud_show_toast(&hud, msg, (SDL_Color){ 166, 227, 161, 255 }, 2000);
+                            } else {
+                                snprintf(msg, sizeof(msg), "[Save slot %d failed]", slot);
+                                gba_hud_show_toast(&hud, msg, (SDL_Color){ 243, 139, 168, 255 }, 2000);
+                            }
+                        }
+                    }
+                    /* F1-F9 & E: Load State (Host or Single Player only; auto-synced when linked) */
+                    else if (down && ((k >= SDLK_F1 && k <= SDLK_F9 && !(ev.key.keysym.mod & KMOD_CTRL)) || k == config.key_quickload)) {
+                        if (is_client_locked(&hud)) {
+                            gba_hud_show_toast(&hud, "[LOAD: HOST ONLY IN LINK MODE]", (SDL_Color){ 243, 139, 168, 255 }, 2000);
+                        } else {
+                            int slot = (k == config.key_quickload) ? 1 : (k - SDLK_F1 + 1);
+                            bool ok = gba_emulator_load_state(emu, slot);
+                            char msg[64];
+                            if (ok) {
+                                snprintf(msg, sizeof(msg), hud.net_mode == GBA_NET_CONNECTED ? "[Load slot %d synced]" : "[Load slot %d]", slot);
+                                gba_hud_show_toast(&hud, msg, (SDL_Color){ 148, 226, 213, 255 }, 2000);
+                            } else {
+                                snprintf(msg, sizeof(msg), "[Slot %d empty]", slot);
                                 gba_hud_show_toast(&hud, msg, (SDL_Color){ 243, 139, 168, 255 }, 2000);
                             }
                         }
@@ -889,8 +998,27 @@ int main(int argc, char** argv) {
                         spam_a_active = down;
                     } else if (k == config.key_spam_b) {
                         spam_b_active = down;
+                    } else if (k == config.key_rewind_slower && down && config.key_rewind_slower != SDLK_UNKNOWN) {
+                        if (config.rewind_speed > 1) config.rewind_speed--;
+                        hud.rewind_speed = config.rewind_speed;
+                        gba_config_save_file(&config, gba_config_get_default_path());
+                        char msg[48];
+                        snprintf(msg, sizeof(msg), "[REWIND SPEED: %s]", rewind_speed_label(config.rewind_speed));
+                        gba_hud_show_toast(&hud, msg, (SDL_Color){ 203, 166, 247, 255 }, 1400);
+                    } else if (k == config.key_rewind_faster && down && config.key_rewind_faster != SDLK_UNKNOWN) {
+                        if (config.rewind_speed < 5) config.rewind_speed++;
+                        hud.rewind_speed = config.rewind_speed;
+                        gba_config_save_file(&config, gba_config_get_default_path());
+                        char msg[48];
+                        snprintf(msg, sizeof(msg), "[REWIND SPEED: %s]", rewind_speed_label(config.rewind_speed));
+                        gba_hud_show_toast(&hud, msg, (SDL_Color){ 203, 166, 247, 255 }, 1400);
                     } else if (k == config.key_hud && down) {
                         hud.show_hud = !hud.show_hud;
+                    /* No F2 overlay toggle: F1-F9 are load-state keys
+                     * (handled above). Overlay opens only via code
+                     * (menu/config) - keybind TBD, decide with user. */
+                    } else if (companion.open && gba_companion_handle_key(&companion, k, down)) {
+                        /* consumed by overlay (Tab / 1-4 / arrows / G) */
                     } else if (k == SDLK_F11 && down && window) {
                         Uint32 flags = SDL_GetWindowFlags(window);
                         SDL_SetWindowFullscreen(window, (flags & SDL_WINDOW_FULLSCREEN_DESKTOP) ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
@@ -935,6 +1063,14 @@ int main(int argc, char** argv) {
             }
         }
 
+        /* Broadcast Host pause/resume to Guest when opening/closing Pause Menu */
+        if (hud.menu_open != prev_menu_open) {
+            prev_menu_open = hud.menu_open;
+            if (hud.net_mode == GBA_NET_CONNECTED && hud.player_id == 0) {
+                gba_emulator_set_paused(emu, hud.menu_open);
+            }
+        }
+
         /* If Menu is Open: Pause Emulation and only Render Menu Frame */
         if (hud.menu_open) {
             if (!headless && renderer && texture) {
@@ -955,6 +1091,11 @@ int main(int argc, char** argv) {
 
                 SDL_RenderCopy(renderer, texture, NULL, &dst_rect);
                 gba_hud_draw(renderer, win_w, win_h, &hud);
+                gba_companion_maybe_refresh(&companion, emu);
+                if (companion.open) {
+                    gba_companion_draw(&companion, renderer, win_w, win_h,
+                                       dst_rect.x, dst_rect.w);
+                }
                 SDL_RenderPresent(renderer);
             }
             usleep(16000);
@@ -973,11 +1114,19 @@ int main(int argc, char** argv) {
 
         if (rewind_hold) {
             gba_emulator_set_keys(emu, base_keys);
-            if ((rewind_tick++ % 2) == 0) {
+            rewind_tick++;
+            int steps = 0;
+            if (config.rewind_speed <= 1) steps = ((rewind_tick % 4) == 0) ? 1 : 0;      /* 0.5x */
+            else if (config.rewind_speed == 2) steps = ((rewind_tick % 2) == 0) ? 1 : 0; /* 1x */
+            else if (config.rewind_speed == 3) steps = 1;                                 /* 2x */
+            else if (config.rewind_speed == 4) steps = 2;                                 /* 4x */
+            else steps = 4;                                                               /* 8x */
+            for (int st = 0; st < steps; st++) {
                 if (!gba_emulator_rewind_step(emu)) {
                     gba_hud_show_toast(&hud, "[REWIND BUFFER EMPTY]", (SDL_Color){ 203, 166, 247, 255 }, 1000);
                     rewind_hold = false;
                     hud.is_rewinding = false;
+                    break;
                 }
             }
             frame_count++;
@@ -1041,19 +1190,37 @@ int main(int argc, char** argv) {
             SDL_SetRenderDrawColor(renderer, 10, 10, 12, 255);
             SDL_RenderClear(renderer);
 
-            /* Calculate 3:2 aspect ratio destination rect filling window cleanly */
+            /* Calculate 3:2 aspect ratio destination rect filling window cleanly.
+             * With the companion open, reserve left/right columns for party/bag
+             * and the tabbed views, and place the game in the middle column. */
+            int avail_w = win_w;
+            int avail_x = 0;
+            if (companion.open && win_w >= 900) {
+                int side = (win_w * 28) / 100;
+                if (side < 260) side = 260;
+                avail_w = win_w - side * 2;
+                avail_x = side;
+            }
             int dst_h = win_h;
             int dst_w = (win_h * GBA_VIDEO_WIDTH) / GBA_VIDEO_HEIGHT;
-            if (dst_w > win_w) {
-                dst_w = win_w;
-                dst_h = (win_w * GBA_VIDEO_HEIGHT) / GBA_VIDEO_WIDTH;
+            if (dst_w > avail_w) {
+                dst_w = avail_w;
+                dst_h = (avail_w * GBA_VIDEO_HEIGHT) / GBA_VIDEO_WIDTH;
             }
-            SDL_Rect dst_rect = { (win_w - dst_w) / 2, (win_h - dst_h) / 2, dst_w, dst_h };
+            SDL_Rect dst_rect = { avail_x + (avail_w - dst_w) / 2, (win_h - dst_h) / 2, dst_w, dst_h };
 
             SDL_RenderCopy(renderer, texture, NULL, &dst_rect);
 
+            /* Companion overlay: refresh live RAM state (<=4 Hz) */
+            gba_companion_maybe_refresh(&companion, emu);
+
             /* Draw HUD overlay */
             gba_hud_draw(renderer, win_w, win_h, &hud);
+
+            if (companion.open) {
+                gba_companion_draw(&companion, renderer, win_w, win_h,
+                                   dst_rect.x, dst_rect.w);
+            }
 
             SDL_RenderPresent(renderer);
         }

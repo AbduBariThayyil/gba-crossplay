@@ -243,7 +243,7 @@ bool gba_browser_scan(GBABrowser* browser, const char* dir_path, SDL_Renderer* r
         game->state_count = 0;
         for (int s = 1; s <= 9; s++) {
             char ss_path[512];
-            snprintf(ss_path, sizeof(ss_path), "%s/%s.ss%d", dir_path, base, s);
+            snprintf(ss_path, sizeof(ss_path), "%s/.ss/%s.ss%d", dir_path, base, s);
             if (access(ss_path, F_OK) == 0) {
                 game->state_count++;
             }

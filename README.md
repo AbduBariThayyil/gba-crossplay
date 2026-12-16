@@ -1,98 +1,128 @@
 # GBA Crossplay
 
-A high-performance, cycle-accurate Game Boy Advance multiplayer emulation suite designed specifically for crossplay between **Arch Linux** and **iOS**.
+Cross-platform Game Boy Advance emulator with **Wi-Fi multiplayer (link cable emulation)** support for Linux, iOS, and Android.
 
-Built on the native `libmgba` C engine, it delivers low-latency GBA Link Cable synchronization over Wi-Fi, bidirectional symmetrical fast-forward (turbo), zero-configuration mDNS/UDP beacon discovery, and a hybrid input system supporting both touch and Bluetooth controllers.
+## Features
 
----
+- **Multiplayer Link Cable Emulation** - Play 2P/4P games over Wi-Fi (My Boy! style)
+- **Pokémon Quetzal 2P Support** - Fixed instant disconnect issue with extended SIO handshake timeout
+- **Fast Forward** - Smooth, consistent speed control (2x, 4x, 8x, 16x, MAX/unbounded)
+- **Rewind** - Configurable rewind buffer (single player)
+- **Save States** - 9 slots + dedicated multiplayer slots (host-only, auto-synced)
+- **Gamepad Support** - Bluetooth controllers on all platforms
+- **Cross-platform** - Linux (SDL2), iOS (Swift/Metal), Android (Kotlin/JNI)
 
-## 🎮 Compatible Games
+## Building
 
-Specifically engineered and verified for titles requiring hardware link cable emulation:
-* **Pokémon Quetzal (Emerald Multiplayer ROM Hack):** Full overworld co-op, real-time following, wild doubles, trades, and battles.
-* **Kirby & The Amazing Mirror:** 4-player real-time 60 FPS platforming with cell phone summoning and separate world exploration.
-
----
-
-## ✨ Features
-
-* **No RetroArch, No Web:** 100% standalone native binaries on Arch Linux and iOS.
-* **Symmetrical Fast-Forward (Turbo):** Either player can hold the Fast-Forward key/button (`Tab` on Linux, dedicated glowing **Turbo** button on iOS, or Controller R2). Both devices accelerate simultaneously in lockstep (2x or 3x) without link cable timeout or buffer overflow.
-* **Auto-Discovery:** Arch Linux broadcasts a local network beacon on UDP 52840. The iOS client automatically discovers the host with a 1-tap join list.
-* **ProMotion & Metal Support:** 60 FPS / 120 FPS Metal rendering on iPhone/iPad.
-* **Hybrid iOS Controls:** On-screen virtual D-Pad, A, B, L, R, Start, Select, and glowing Turbo button with haptic feedback, plus automatic MFi/Xbox/PlayStation controller detection.
-* **BSPWM / Tiling Friendly:** Lightweight SDL2 + pixel font HUD on Arch Linux with integer aspect ratio preservation.
-
----
-
-## 🚀 Arch Linux Quickstart
-
-### 1. Build
+### Linux (Desktop)
 ```bash
-cd gba-crossplay
-make all
+# Install dependencies (Arch/Manjaro)
+sudo pacman -S sdl2 libpng zlib mgba
+
+# Or Ubuntu/Debian
+sudo apt install libsdl2-dev libpng-dev zlib1g-dev libmgba-dev
+
+# Build
+make
+./linux/gba-crossplay /path/to/game.gba
 ```
 
-### 2. Host a Multiplayer Session
+### iOS (iPad/iPhone)
+**Requirements:** Mac with Xcode 15+, Apple Developer account (free tier works for 7-day signing)
+
 ```bash
-./linux/gba-crossplay /path/to/pokemon_quetzal.gba --host 52841
+# On Mac, run the build script
+./build-ios-local.sh
 ```
-* The beacon will start broadcasting on your local Wi-Fi automatically.
-* Once the iOS player joins, the session will launch into link cable mode.
 
-### 3. Controls (Arch Linux)
-| Action | Keyboard | Gamepad (Xbox/PlayStation) |
-| :--- | :--- | :--- |
-| **D-Pad** | Arrow Keys / WASD | D-Pad / Left Stick |
-| **A Button** | `X` | `A` (Xbox) / `Cross` (PS) |
-| **B Button** | `Z` | `B` (Xbox) / `Circle` (PS) |
-| **L Shoulder** | `A` | `Left Bumper` (LB) |
-| **R Shoulder** | `S` | `Right Bumper` (RB) |
-| **Start / Select** | `Enter` / `Backspace` | `Start` / `Back` |
-| **Fast-Forward (Turbo)** | `Tab` (Hold) | `Right Trigger` (RT / R2) |
-| **Toggle HUD** | `F1` | - |
-| **Quit** | `Esc` | - |
+This will:
+1. Build the app for your connected iPad
+2. Create `GBACrossplay-Debug.ipa` in project root
+3. Install directly on connected device via USB
 
----
+**Alternative:** Push to GitHub → GitHub Actions builds IPA automatically (see below).
 
-## 📱 iOS Sideloading Quickstart
+### Android
+```bash
+# Open android/ in Android Studio, or:
+cd android
+./gradlew assembleDebug
+# APK at android/app/build/outputs/apk/debug/app-debug.apk
+```
 
-### 1. Download `.ipa` from GitHub Actions
-* Go to the **Actions** tab on your GitHub repository.
-* Click on the latest workflow run under **Build iOS IPA**.
-* Download the `GBACrossplay-iOS-IPA` artifact.
+## GitHub Actions CI/CD
 
-### 2. Install with AltStore / SideStore
-1. Open the `.ipa` file on your iPhone.
-2. Tap **Share → AltStore** (or SideStore / TrollStore).
-3. The app will install with zero errors and appear on your Home Screen.
+The repo includes workflows for automatic builds:
 
-### 3. Join the Game
-1. Open **GBA Crossplay** on iOS.
-2. Ensure your iPhone is connected to the same Wi-Fi as your Arch Linux PC.
-3. Tap **Lobby (Scan)** at the top.
-4. Your Arch Linux host will appear in the list. Tap **Join** to connect!
-5. Use touch controls or pair any Bluetooth Xbox/PlayStation/Backbone controller.
+1. **Create the repo on GitHub** (if not exists):
+   ```bash
+   gh repo create AbduBariThayyil/gba-crossplay --public --source=. --push
+   ```
 
----
+2. **Add secrets** in GitHub repo settings:
+   - `APPLE_TEAM_ID` - Your Apple Developer Team ID (10 chars)
+   - `APPLE_ID` - Your Apple ID email
+   - `APP_PASSWORD` - App-specific password from appleid.apple.com
 
-## 📁 Project Structure
+3. **Trigger build** - Push to master or create a tag `v1.0.0`:
+   ```bash
+   git tag v1.0.0 && git push origin v1.0.0
+   ```
+
+4. **Download IPA** - From Actions artifacts (30-day retention) or Releases page
+
+## Multiplayer Usage
+
+### Host (Player 1)
+1. Load ROM → Menu → Link Remote → "Host Link Server"
+2. Wait for peer or share your IP
+
+### Guest (Player 2)
+1. Load **same ROM** (must match CRC32)
+2. Menu → Link Remote → Select host from "Nearby Hosts" or "Manual Connect"
+
+### In-Game (Pokémon Quetzal/Gen 3)
+1. Both players: Go to Pokémon Center → Cable Club
+2. Select **2P/Coop** mode
+3. Connection establishes automatically
+4. **Multiplayer Save/Load** (Host only):
+   - Linux: `Ctrl+1..9` = MP Save, `Ctrl+F1..F9` = MP Load
+   - iOS: Menu → "MP Save slot 1 (Synced)" / "MP Load slot 1 (Synced)"
+   - Uses dedicated slots 10-18, separate from single-player saves
+   - Both players load/save simultaneously
+
+## Fast Forward Controls
+- **Linux:** `Page Up` / `Page Down` (or menu)
+- **iOS:** Menu → Speed → 2x/4x/8x/MAX
+- **Android:** On-screen turbo button
+
+## Architecture
 
 ```
-gba-crossplay/
-├── core/                       # Shared GBA network link protocol & turbo sync
-│   ├── link_protocol.h         # SIO packet serialization & opcodes
-│   ├── link_protocol.c         # State machine & packet transport
-│   ├── turbo_sync.h            # Symmetrical turbo coordinator
-│   └── turbo_sync.c            # Frame delay & lockstep pacing
-├── linux/                      # Native Arch Linux SDL2 client
-│   ├── include/                # Audio, discovery, emulator, HUD headers
-│   ├── src/                    # Implementation files
-│   └── Makefile                # Linux build definition
-├── ios/                        # Native iOS SwiftUI + Metal client
-│   ├── GBACrossplay/           # Swift, Metal, and GameController source
-│   ├── GBACrossplay.xcodeproj  # Xcode project configuration
-│   └── Info.plist              # Permissions & document associations
-├── .github/workflows/          # CI/CD pipeline building iOS .ipa
-└── tests/                      # Core protocol & turbo sync unit tests
+core/                 # Shared C libraries
+├── link_protocol.h/.c    # Network protocol (TCP, packets)
+└── turbo_sync.h/.c       # Frame pacing & turbo coordination
+
+linux/                # Linux SDL2 client
+├── src/main.c            # Main loop, input, rendering
+├── src/emulator.c        # mGBA integration, SIO driver
+└── include/              # Public headers
+
+ios/GBACrossplay/     # iOS Swift app
+├── Bridge/EmulatorBridge.m/.h  # C/Obj-C bridge to mGBA
+└── Views/                # SwiftUI views
+
+android/              # Android Kotlin + JNI
+└── app/src/main/cpp/jni_bridge.c  # Shared C core
 ```
+
+## Key Fixes in This Version
+
+1. **Pokémon Quetzal 2P Fix** - Extended SIO handshake timeout from 40ms → 120ms for Gen 3 multiplayer
+2. **iOS Fast-Forward Stabilization** - Corrected frame pacing to actual GBA timing (16742μs/frame)
+3. **Host-Only MP Save/Load** - Dedicated slot namespace (10-18), auto-sync to guest
+4. **Cross-platform Turbo Sync** - Host controls speed, clients follow automatically
+
+## License
+
+MIT - See individual mGBA/SDL2 licenses for bundled components.

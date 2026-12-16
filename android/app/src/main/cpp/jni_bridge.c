@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <poll.h>
 #include <pthread.h>
 #include <time.h>
@@ -185,8 +186,11 @@ static bool handle_packet(const GBALinkHeader* hdr, bool* got_sio, GBAPacketSIOM
         GBAPacketSIOMulti pkt;
         if (gba_link_recv_payload(g_socket_fd, hdr, &pkt, sizeof(pkt)) > 0) {
             if (g_player_id == 0) {
-                if (out_sio) *out_sio = pkt;
-                if (got_sio) *got_sio = true;
+                /* Host: ignore stale replies from a transfer that already timed out. */
+                if (pkt.transfer_id == g_xfer_ctr) {
+                    if (out_sio) *out_sio = pkt;
+                    if (got_sio) *got_sio = true;
+                }
             } else {
                 GBAPacketSIOMulti reply;
                 memset(&reply, 0, sizeof(reply));
@@ -388,6 +392,7 @@ static void disconnect_internal(void) {
     }
     g_player_id = 0;
     g_xfer_ctr = 0;
+    g_is_paused = false;
     gba_turbo_init(&g_turbo, 0, g_turbo.multiplier);
     gba_turbo_set_callback(&g_turbo, on_turbo_cb, NULL);
     if (g_gba) {
@@ -801,11 +806,27 @@ JNIEXPORT jboolean JNICALL Java_cc_daudau_linkboy_MainActivity_nativeConnectHost
     disconnect_internal();
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd >= 0) {
-        gba_link_configure_socket(fd);
         struct sockaddr_in addr; memset(&addr, 0, sizeof(addr));
         addr.sin_family = AF_INET; addr.sin_port = htons(port ? (uint16_t)port : GBA_LINK_DEFAULT_PORT);
-        if (inet_pton(AF_INET, ip, &addr.sin_addr) == 1 && connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
-            g_socket_fd = fd; g_player_id = 1;
+        bool connected = false;
+        if (inet_pton(AF_INET, ip, &addr.sin_addr) == 1) {
+            /* Non-blocking connect with a bounded wait (EINPROGRESS is normal). */
+            gba_link_configure_socket(fd);
+            int rc = connect(fd, (struct sockaddr*)&addr, sizeof(addr));
+            if (rc == 0) {
+                connected = true;
+            } else if (errno == EINPROGRESS) {
+                struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+                int pr;
+                do {
+                    pr = poll(&pfd, 1, 3000);
+                } while (pr < 0 && errno == EINTR);
+                int soerr = 0; socklen_t slen = sizeof(soerr);
+                if (pr > 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0 && soerr == 0) connected = true;
+            }
+        }
+        if (connected) {
+            g_socket_fd = fd; g_player_id = 1; g_is_paused = false;
             gba_turbo_init(&g_turbo, 1, g_turbo.multiplier);
             gba_turbo_set_callback(&g_turbo, on_turbo_cb, NULL);
             if (g_gba) g_gba->memory.io[REG_SIOCNT >> 1] = (g_gba->memory.io[REG_SIOCNT >> 1] & ~0x003C) | (1 << 4) | 0x000C;

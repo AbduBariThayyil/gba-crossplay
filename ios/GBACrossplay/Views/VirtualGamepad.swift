@@ -1,5 +1,9 @@
 import SwiftUI
 
+enum GamepadControlSlot: String, CaseIterable {
+    case dpad, ab, l, r, turbo, rewind, spam, spamA, spamB, qs, ql, menu
+}
+
 class GamepadLayoutSettings: ObservableObject {
     @AppStorage("btn_show_l") var showL: Bool = true
     @AppStorage("btn_show_r") var showR: Bool = true
@@ -8,73 +12,111 @@ class GamepadLayoutSettings: ObservableObject {
     @AppStorage("btn_show_turbo") var showTurbo: Bool = true
     @AppStorage("btn_show_rewind") var showRewind: Bool = true
     @AppStorage("btn_show_spam") var showSpam: Bool = true
+    @AppStorage("btn_show_spam_a") var showSpamA: Bool = false
+    @AppStorage("btn_show_spam_b") var showSpamB: Bool = false
     @AppStorage("btn_show_qs") var showQuickSave: Bool = false
     @AppStorage("btn_show_ql") var showQuickLoad: Bool = false
 
-    @AppStorage("pos_dpad_x") var dpadX: Double = 0
-    @AppStorage("pos_dpad_y") var dpadY: Double = 0
-    @AppStorage("pos_ab_x") var abX: Double = 0
-    @AppStorage("pos_ab_y") var abY: Double = 0
-    @AppStorage("pos_l_x") var lX: Double = 0
-    @AppStorage("pos_l_y") var lY: Double = 0
-    @AppStorage("pos_r_x") var rX: Double = 0
-    @AppStorage("pos_r_y") var rY: Double = 0
-    @AppStorage("pos_turbo_x") var turboX: Double = 0
-    @AppStorage("pos_turbo_y") var turboY: Double = 0
-    @AppStorage("pos_rewind_x") var rewindX: Double = 0
-    @AppStorage("pos_rewind_y") var rewindY: Double = 0
-    @AppStorage("pos_spam_x") var spamX: Double = 0
-    @AppStorage("pos_spam_y") var spamY: Double = 0
-    @AppStorage("pos_qs_x") var qsX: Double = 0
-    @AppStorage("pos_qs_y") var qsY: Double = 0
-    @AppStorage("pos_ql_x") var qlX: Double = 0
-    @AppStorage("pos_ql_y") var qlY: Double = 0
-    @AppStorage("pos_menu_x") var menuX: Double = 0
-    @AppStorage("pos_menu_y") var menuY: Double = 0
+    @Published private var offsets: [String: Double] = [:]
 
-    struct Snapshot {
-        let showL, showR, showStart, showSelect, showTurbo, showRewind, showSpam, showQuickSave, showQuickLoad: Bool
-        let dpadX, dpadY, abX, abY, lX, lY, rX, rY, turboX, turboY, rewindX, rewindY, spamX, spamY, qsX, qsY, qlX, qlY, menuX, menuY: Double
+    init() {
+        var loaded: [String: Double] = [:]
+        let defaults = UserDefaults.standard
+        for prefix in ["p", "l"] {
+            for slot in GamepadControlSlot.allCases {
+                for axis in ["x", "y"] {
+                    let key = Self.storageKey(prefix: prefix, slot: slot, axis: axis)
+                    let legacyKey = "pos_\(slot.rawValue)_\(axis)"
+                    if defaults.object(forKey: key) != nil {
+                        loaded[key] = defaults.double(forKey: key)
+                    } else if defaults.object(forKey: legacyKey) != nil {
+                        loaded[key] = defaults.double(forKey: legacyKey)
+                    } else {
+                        loaded[key] = 0
+                    }
+                }
+            }
+        }
+        self.offsets = loaded
     }
 
-    func captureSnapshot() -> Snapshot {
+    private static func orientationPrefix(_ isLandscape: Bool) -> String {
+        isLandscape ? "l" : "p"
+    }
+
+    private static func storageKey(prefix: String, slot: GamepadControlSlot, axis: String) -> String {
+        "\(prefix)_pos_\(slot.rawValue)_\(axis)"
+    }
+
+    func offset(_ slot: GamepadControlSlot, axis: String, isLandscape: Bool) -> Double {
+        let key = Self.storageKey(prefix: Self.orientationPrefix(isLandscape), slot: slot, axis: axis)
+        return offsets[key] ?? 0
+    }
+
+    func setOffset(_ slot: GamepadControlSlot, axis: String, isLandscape: Bool, value: Double) {
+        let key = Self.storageKey(prefix: Self.orientationPrefix(isLandscape), slot: slot, axis: axis)
+        offsets[key] = value
+        UserDefaults.standard.set(value, forKey: key)
+    }
+
+    func bindingX(_ slot: GamepadControlSlot, isLandscape: Bool) -> Binding<Double> {
+        Binding(
+            get: { self.offset(slot, axis: "x", isLandscape: isLandscape) },
+            set: { self.setOffset(slot, axis: "x", isLandscape: isLandscape, value: $0) }
+        )
+    }
+
+    func bindingY(_ slot: GamepadControlSlot, isLandscape: Bool) -> Binding<Double> {
+        Binding(
+            get: { self.offset(slot, axis: "y", isLandscape: isLandscape) },
+            set: { self.setOffset(slot, axis: "y", isLandscape: isLandscape, value: $0) }
+        )
+    }
+
+    struct Snapshot {
+        let isLandscape: Bool
+        let showL, showR, showStart, showSelect, showTurbo, showRewind, showSpam, showSpamA, showSpamB, showQuickSave, showQuickLoad: Bool
+        let offsets: [String: Double]
+    }
+
+    func captureSnapshot(isLandscape: Bool) -> Snapshot {
         Snapshot(
+            isLandscape: isLandscape,
             showL: showL, showR: showR, showStart: showStart, showSelect: showSelect,
             showTurbo: showTurbo, showRewind: showRewind, showSpam: showSpam,
+            showSpamA: showSpamA, showSpamB: showSpamB,
             showQuickSave: showQuickSave, showQuickLoad: showQuickLoad,
-            dpadX: dpadX, dpadY: dpadY, abX: abX, abY: abY, lX: lX, lY: lY, rX: rX, rY: rY,
-            turboX: turboX, turboY: turboY, rewindX: rewindX, rewindY: rewindY,
-            spamX: spamX, spamY: spamY, qsX: qsX, qsY: qsY, qlX: qlX, qlY: qlY,
-            menuX: menuX, menuY: menuY
+            offsets: offsets
         )
     }
 
     func restoreSnapshot(_ s: Snapshot) {
         showL = s.showL; showR = s.showR; showStart = s.showStart; showSelect = s.showSelect
         showTurbo = s.showTurbo; showRewind = s.showRewind; showSpam = s.showSpam
+        showSpamA = s.showSpamA; showSpamB = s.showSpamB
         showQuickSave = s.showQuickSave; showQuickLoad = s.showQuickLoad
-        dpadX = s.dpadX; dpadY = s.dpadY; abX = s.abX; abY = s.abY
-        lX = s.lX; lY = s.lY; rX = s.rX; rY = s.rY
-        turboX = s.turboX; turboY = s.turboY; rewindX = s.rewindX; rewindY = s.rewindY
-        spamX = s.spamX; spamY = s.spamY; qsX = s.qsX; qsY = s.qsY; qlX = s.qlX; qlY = s.qlY
-        menuX = s.menuX; menuY = s.menuY
+        let prefix = Self.orientationPrefix(s.isLandscape)
+        let defaults = UserDefaults.standard
+        for (k, v) in s.offsets where k.hasPrefix("\(prefix)_") {
+            offsets[k] = v
+            defaults.set(v, forKey: k)
+        }
     }
 
-    func resetPositions() {
-        dpadX = 0; dpadY = 0
-        abX = 0; abY = 0
-        lX = 0; lY = 0
-        rX = 0; rY = 0
-        turboX = 0; turboY = 0
-        rewindX = 0; rewindY = 0
-        spamX = 0; spamY = 0
-        qsX = 0; qsY = 0
-        qlX = 0; qlY = 0
-        menuX = 0; menuY = 0
+    func resetPositions(isLandscape: Bool) {
+        let prefix = Self.orientationPrefix(isLandscape)
+        let defaults = UserDefaults.standard
+        for slot in GamepadControlSlot.allCases {
+            for axis in ["x", "y"] {
+                let key = Self.storageKey(prefix: prefix, slot: slot, axis: axis)
+                offsets[key] = 0
+                defaults.set(0.0, forKey: key)
+            }
+        }
     }
 
-    func resetToDefaults() {
-        resetPositions()
+    func resetToDefaults(isLandscape: Bool) {
+        resetPositions(isLandscape: isLandscape)
         showL = true
         showR = true
         showStart = true
@@ -82,6 +124,8 @@ class GamepadLayoutSettings: ObservableObject {
         showTurbo = true
         showRewind = true
         showSpam = true
+        showSpamA = false
+        showSpamB = false
         showQuickSave = false
         showQuickLoad = false
     }
@@ -375,6 +419,8 @@ private struct UIKitDPadView: UIViewRepresentable {
 struct VirtualGamepad: View {
     @ObservedObject var layout: GamepadLayoutSettings
     @Binding var isEditingLayout: Bool
+    let isLandscape: Bool
+    var isClientLocked: Bool = false
     var onToast: ((String) -> Void)? = nil
 
     @State private var isTurboActive: Bool = false
@@ -385,69 +431,84 @@ struct VirtualGamepad: View {
     private let haptic = UIImpactFeedbackGenerator(style: .light)
 
     var body: some View {
-        VStack {
+        VStack(spacing: 8) {
             // Top Utility & Shoulder Row
-            HStack(spacing: 12) {
+            HStack(spacing: 6) {
                 if layout.showL {
-                    draggableControl(x: $layout.lX, y: $layout.lY) {
+                    draggableControl(.l) {
                         shoulderButton("L", bit: 9)
                     }
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 if layout.showRewind {
-                    draggableControl(x: $layout.rewindX, y: $layout.rewindY) {
+                    draggableControl(.rewind) {
                         rewindPill
                     }
                 }
 
                 if layout.showSpam {
-                    draggableControl(x: $layout.spamX, y: $layout.spamY) {
+                    draggableControl(.spam) {
                         spamPill
                     }
                 }
 
                 if layout.showTurbo {
-                    draggableControl(x: $layout.turboX, y: $layout.turboY) {
+                    draggableControl(.turbo) {
                         turboPill
                     }
                 }
 
                 if layout.showQuickSave {
-                    draggableControl(x: $layout.qsX, y: $layout.qsY) {
+                    draggableControl(.qs) {
                         quickSavePill
                     }
                 }
 
                 if layout.showQuickLoad {
-                    draggableControl(x: $layout.qlX, y: $layout.qlY) {
+                    draggableControl(.ql) {
                         quickLoadPill
                     }
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 if layout.showR {
-                    draggableControl(x: $layout.rX, y: $layout.rY) {
+                    draggableControl(.r) {
                         shoulderButton("R", bit: 8)
                     }
                 }
             }
-            .padding(.horizontal, 24)
+            .padding(.horizontal, isLandscape ? 24 : 14)
+
+            if layout.showSpamA || layout.showSpamB {
+                HStack(spacing: 10) {
+                    if layout.showSpamA {
+                        draggableControl(.spamA) {
+                            spamBitPill(bit: 0, symbolName: "a.circle.fill", tint: .blue)
+                        }
+                    }
+                    if layout.showSpamB {
+                        draggableControl(.spamB) {
+                            spamBitPill(bit: 1, symbolName: "b.circle.fill", tint: .red)
+                        }
+                    }
+                }
+            }
 
             Spacer()
 
             // Main Controls: D-Pad, Start/Select, and A/B
             HStack(alignment: .bottom) {
-                draggableControl(x: $layout.dpadX, y: $layout.dpadY) {
+                draggableControl(.dpad) {
                     dpadView
                 }
 
                 Spacer()
 
                 if layout.showSelect || layout.showStart {
-                    draggableControl(x: $layout.menuX, y: $layout.menuY) {
+                    draggableControl(.menu) {
                         HStack(spacing: 16) {
                             if layout.showSelect { menuPill(name: "SELECT", bit: 2) }
                             if layout.showStart  { menuPill(name: "START", bit: 3) }
@@ -458,7 +519,7 @@ struct VirtualGamepad: View {
 
                 Spacer()
 
-                draggableControl(x: $layout.abX, y: $layout.abY) {
+                draggableControl(.ab) {
                     abView
                 }
             }
@@ -466,16 +527,28 @@ struct VirtualGamepad: View {
             .padding(.bottom, 16)
         }
         .onAppear {
+            isTurboActive = EmulatorBridge.shared.isTurboActive
             inputState.onSpamMaskChanged = { newMask in
                 spamMask = newMask
                 isPickingSpam = false
             }
         }
+        .onChange(of: isClientLocked) { locked in
+            if locked {
+                isTurboActive = false
+                isRewindActive = false
+            }
+        }
     }
 
     @ViewBuilder
-    private func draggableControl<Content: View>(x: Binding<Double>, y: Binding<Double>, @ViewBuilder content: @escaping () -> Content) -> some View {
-        DraggableControl(x: x, y: y, isEditingLayout: isEditingLayout, content: content)
+    private func draggableControl<Content: View>(_ slot: GamepadControlSlot, @ViewBuilder content: @escaping () -> Content) -> some View {
+        DraggableControl(
+            x: layout.bindingX(slot, isLandscape: isLandscape),
+            y: layout.bindingY(slot, isLandscape: isLandscape),
+            isEditingLayout: isEditingLayout,
+            content: content
+        )
     }
 
     private func shoulderButton(_ title: String, bit: Int) -> some View {
@@ -494,7 +567,14 @@ struct VirtualGamepad: View {
             isEditingLayout: isEditingLayout,
             inputState: inputState
         )
-        .frame(width: 80, height: 44)
+        .frame(width: 72, height: 42)
+    }
+
+    private func toggleSpamBit(_ bit: Int) {
+        let next = inputState.spamMask ^ (1 << bit)
+        inputState.spamMask = next
+        spamMask = next
+        EmulatorBridge.shared.setSpamKeys(next)
     }
 
     private var spamPill: some View {
@@ -505,116 +585,155 @@ struct VirtualGamepad: View {
                 inputState.isPickingSpam = isPickingSpam
             }
         }) {
-            HStack(spacing: 4) {
-                Image(systemName: "repeat")
-                Text(isPickingSpam ? "PICK" : "SPAM")
+            Image(systemName: isPickingSpam ? "scope" : "repeat")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(isPickingSpam ? .black : .white)
+                .frame(width: 38, height: 36)
+                .background(isPickingSpam ? Color.yellow : (spamMask != 0 ? Color.cyan.opacity(0.55) : Color.cyan.opacity(0.25)))
+                .cornerRadius(18)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18)
+                        .stroke(isPickingSpam ? Color.yellow : Color.cyan, lineWidth: (isPickingSpam || spamMask != 0) ? 2 : 1)
+                )
+        }
+    }
+
+    private func spamBitPill(bit: Int, symbolName: String, tint: Color) -> some View {
+        let active = (spamMask & (1 << bit)) != 0
+        return Button(action: {
+            if !isEditingLayout {
+                haptic.impactOccurred()
+                toggleSpamBit(bit)
             }
-            .font(.caption.bold())
-            .foregroundColor(isPickingSpam ? .black : .white)
-            .frame(width: 84, height: 38)
-            .background(isPickingSpam ? Color.yellow : (spamMask != 0 ? Color.cyan.opacity(0.55) : Color.cyan.opacity(0.25)))
-            .cornerRadius(19)
+        }) {
+            HStack(spacing: 2) {
+                Image(systemName: "repeat")
+                    .font(.system(size: 10, weight: .bold))
+                Image(systemName: symbolName)
+                    .font(.system(size: 14, weight: .bold))
+            }
+            .foregroundColor(active ? .black : .white)
+            .frame(width: 46, height: 34)
+            .background(active ? tint : tint.opacity(0.28))
+            .cornerRadius(17)
             .overlay(
-                RoundedRectangle(cornerRadius: 19)
-                    .stroke(isPickingSpam ? Color.yellow : Color.cyan, lineWidth: (isPickingSpam || spamMask != 0) ? 2 : 1)
+                RoundedRectangle(cornerRadius: 17)
+                    .stroke(active ? Color.white : tint, lineWidth: active ? 2 : 1)
             )
         }
     }
 
     private var rewindPill: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "backward.fill")
-            Text("REW")
-        }
-        .font(.caption.bold())
-        .foregroundColor(isRewindActive ? .black : .white)
-        .frame(width: 84, height: 38)
-        .background(isRewindActive ? Color.purple : Color.purple.opacity(0.35))
-        .cornerRadius(19)
-        .overlay(
-            RoundedRectangle(cornerRadius: 19)
-                .stroke(Color.purple, lineWidth: isRewindActive ? 2 : 1)
-        )
-        .simultaneousGesture(
-            isEditingLayout ? nil : DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    if !isRewindActive {
-                        isRewindActive = true
-                        haptic.impactOccurred()
-                        EmulatorBridge.shared.setRewindActive(true)
+        Image(systemName: "backward.fill")
+            .font(.system(size: 14, weight: .bold))
+            .foregroundColor(isRewindActive ? .black : .white)
+            .frame(width: 38, height: 36)
+            .background(isRewindActive ? Color.purple : Color.purple.opacity(0.32))
+            .cornerRadius(18)
+            .overlay(
+                RoundedRectangle(cornerRadius: 18)
+                    .stroke(Color.purple, lineWidth: isRewindActive ? 2 : 1)
+            )
+            .opacity(isClientLocked ? 0.35 : 1.0)
+            .simultaneousGesture(
+                isEditingLayout ? nil : DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        if isClientLocked {
+                            if !isRewindActive {
+                                isRewindActive = true
+                                onToast?("Host controls Rewind in Link Mode")
+                            }
+                            return
+                        }
+                        if !isRewindActive {
+                            isRewindActive = true
+                            haptic.impactOccurred()
+                            EmulatorBridge.shared.setRewindActive(true)
+                        }
                     }
-                }
-                .onEnded { _ in
-                    isRewindActive = false
-                    EmulatorBridge.shared.setRewindActive(false)
-                }
-        )
+                    .onEnded { _ in
+                        if isRewindActive {
+                            isRewindActive = false
+                            if !isClientLocked {
+                                EmulatorBridge.shared.setRewindActive(false)
+                            }
+                        }
+                    }
+            )
     }
 
     private var quickSavePill: some View {
         Button(action: {
             if !isEditingLayout {
                 haptic.impactOccurred()
-                let ok = EmulatorBridge.shared.saveStateSlot(1)
-                onToast?(ok ? "Save slot 1" : "Save Failed")
+                if isClientLocked {
+                    onToast?("Host only in Link Mode")
+                    return
+                }
+                EmulatorBridge.shared.saveStateSlotAsync(1) { ok in
+                    onToast?(ok ? "Save slot 1" : "Save Failed")
+                }
             }
         }) {
-            HStack(spacing: 4) {
-                Image(systemName: "square.and.arrow.down")
-                Text("QS")
-            }
-            .font(.caption.bold())
-            .foregroundColor(.white)
-            .frame(width: 68, height: 38)
-            .background(Color.green.opacity(0.32))
-            .cornerRadius(19)
-            .overlay(RoundedRectangle(cornerRadius: 19).stroke(Color.green, lineWidth: 1))
+            Image(systemName: "square.and.arrow.down")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.white)
+                .frame(width: 38, height: 36)
+                .background(Color.green.opacity(0.32))
+                .cornerRadius(18)
+                .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.green, lineWidth: 1))
         }
+        .opacity(isClientLocked ? 0.35 : 1.0)
     }
 
     private var quickLoadPill: some View {
         Button(action: {
             if !isEditingLayout {
                 haptic.impactOccurred()
-                let ok = EmulatorBridge.shared.loadStateSlot(1)
-                onToast?(ok ? "Load slot 1" : "Slot 1 Empty")
+                if isClientLocked {
+                    onToast?("Host only in Link Mode")
+                    return
+                }
+                EmulatorBridge.shared.loadStateSlotAsync(1) { ok in
+                    onToast?(ok ? "Load slot 1" : "Slot 1 Empty")
+                }
             }
         }) {
-            HStack(spacing: 4) {
-                Image(systemName: "arrow.uturn.down.circle")
-                Text("QL")
-            }
-            .font(.caption.bold())
-            .foregroundColor(.white)
-            .frame(width: 68, height: 38)
-            .background(Color.teal.opacity(0.32))
-            .cornerRadius(19)
-            .overlay(RoundedRectangle(cornerRadius: 19).stroke(Color.teal, lineWidth: 1))
+            Image(systemName: "arrow.uturn.down.circle")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.white)
+                .frame(width: 38, height: 36)
+                .background(Color.teal.opacity(0.32))
+                .cornerRadius(18)
+                .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.teal, lineWidth: 1))
         }
+        .opacity(isClientLocked ? 0.35 : 1.0)
     }
 
     private var turboPill: some View {
         Button(action: {
             if !isEditingLayout {
-                isTurboActive.toggle()
                 haptic.impactOccurred()
+                if isClientLocked {
+                    onToast?("Host controls Turbo in Link Mode")
+                    return
+                }
+                isTurboActive.toggle()
                 EmulatorBridge.shared.setTurboActive(isTurboActive)
             }
         }) {
-            HStack(spacing: 4) {
-                Image(systemName: "bolt.fill")
-                Text("TURBO")
-            }
-            .font(.caption.bold())
-            .foregroundColor(isTurboActive ? .black : .white)
-            .frame(width: 90, height: 38)
-            .background(isTurboActive ? Color.orange : Color.orange.opacity(0.3))
-            .cornerRadius(19)
-            .overlay(
-                RoundedRectangle(cornerRadius: 19)
-                    .stroke(Color.orange, lineWidth: isTurboActive ? 2 : 1)
-            )
+            Image(systemName: "bolt.fill")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(isTurboActive ? .black : .white)
+                .frame(width: 38, height: 36)
+                .background(isTurboActive ? Color.orange : Color.orange.opacity(0.3))
+                .cornerRadius(18)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18)
+                        .stroke(Color.orange, lineWidth: isTurboActive ? 2 : 1)
+                )
         }
+        .opacity(isClientLocked ? 0.35 : 1.0)
     }
 
     private var dpadView: some View {

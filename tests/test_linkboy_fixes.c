@@ -80,6 +80,49 @@ int main(void) {
         close(sv[0]); close(sv[1]);
         printf("[OK] socket stays nonblocking\n");
     }
+    /* 6. MyBoy-style frame lockstep, state ACK, and pause ACK packet roundtrips */
+    {
+        int sv[2]; assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        GBAPacketFrameSync fs = { .frame_id = 12345, .multiplier = 3, .is_turbo = 1, .is_paused = 0, .flags = 1 };
+        assert(gba_link_send_packet(sv[0], PKT_FRAME_SYNC, 0, &fs, sizeof(fs)) == 0);
+
+        GBAPacketFrameAck fa = { .frame_id = 12344, .local_send_data = 0xBEEF, .siocnt = 0x2008, .ready = 1 };
+        assert(gba_link_send_packet(sv[1], PKT_FRAME_ACK, 1, &fa, sizeof(fa)) == 0);
+
+        GBAPacketStateAck sa = { .frame_id = 12345, .kind = 1, .ok = 1, .pad = 0 };
+        assert(gba_link_send_packet(sv[1], PKT_STATE_ACK, 1, &sa, sizeof(sa)) == 0);
+
+        GBAPacketPauseAck pa = { .frame_id = 12345, .is_paused = 1 };
+        assert(gba_link_send_packet(sv[1], PKT_PAUSE_ACK, 1, &pa, sizeof(pa)) == 0);
+
+        GBALinkHeader hdr;
+        GBAPacketFrameSync got_fs;
+        assert(gba_link_recv_header(sv[1], &hdr) == (int)sizeof(hdr));
+        assert(hdr.type == PKT_FRAME_SYNC);
+        assert(gba_link_recv_payload(sv[1], &hdr, &got_fs, sizeof(got_fs)) == (int)sizeof(got_fs));
+        assert(got_fs.frame_id == 12345 && got_fs.multiplier == 3 && got_fs.is_turbo == 1);
+
+        GBAPacketFrameAck got_fa;
+        assert(gba_link_recv_header(sv[0], &hdr) == (int)sizeof(hdr));
+        assert(hdr.type == PKT_FRAME_ACK);
+        assert(gba_link_recv_payload(sv[0], &hdr, &got_fa, sizeof(got_fa)) == (int)sizeof(got_fa));
+        assert(got_fa.frame_id == 12344 && got_fa.local_send_data == 0xBEEF && got_fa.siocnt == 0x2008);
+
+        GBAPacketStateAck got_sa;
+        assert(gba_link_recv_header(sv[0], &hdr) == (int)sizeof(hdr));
+        assert(hdr.type == PKT_STATE_ACK);
+        assert(gba_link_recv_payload(sv[0], &hdr, &got_sa, sizeof(got_sa)) == (int)sizeof(got_sa));
+        assert(got_sa.frame_id == 12345 && got_sa.kind == 1 && got_sa.ok == 1);
+
+        GBAPacketPauseAck got_pa;
+        assert(gba_link_recv_header(sv[0], &hdr) == (int)sizeof(hdr));
+        assert(hdr.type == PKT_PAUSE_ACK);
+        assert(gba_link_recv_payload(sv[0], &hdr, &got_pa, sizeof(got_pa)) == (int)sizeof(got_pa));
+        assert(got_pa.frame_id == 12345 && got_pa.is_paused == 1);
+
+        close(sv[0]); close(sv[1]);
+        printf("[OK] lockstep & sync ack packet round-trips\n");
+    }
     printf("All Link-Boy fix tests passed!\n");
     return 0;
 }

@@ -83,7 +83,8 @@ class BonjourDiscovery: ObservableObject {
         var ip = "127.0.0.1"
         if case let .hostPort(host, _) = connection.endpoint {
             if case let .ipv4(addr) = host {
-                ip = "\(addr)"
+                let raw = "\(addr)"
+                ip = raw.split(separator: "%").first.map(String.init) ?? raw
             }
         }
 

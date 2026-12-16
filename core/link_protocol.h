@@ -21,13 +21,17 @@ typedef enum {
     PKT_WELCOME      = 0x02,
     PKT_SIO_MULTI    = 0x10,
     PKT_SIO_NORMAL   = 0x11,
+    PKT_FRAME_SYNC   = 0x12,  /* Host frame lockstep + speed + pause broadcast */
+    PKT_FRAME_ACK    = 0x13,  /* Guest frame lockstep ack + local SIO word */
     PKT_TURBO_STATE  = 0x20,
     PKT_PING         = 0x30,
     PKT_PONG         = 0x31,
     PKT_DISCONNECT   = 0xFF,
     PKT_SAVE_STATE   = 0x40,  /* Multiplayer save state sync */
     PKT_LOAD_STATE   = 0x41,  /* Multiplayer load state sync */
-    PKT_PAUSE_SYNC   = 0x50   /* Pause/resume synchronization */
+    PKT_STATE_ACK    = 0x42,  /* Guest loaded/synced state barrier ack */
+    PKT_PAUSE_SYNC   = 0x50,  /* Pause/resume synchronization */
+    PKT_PAUSE_ACK    = 0x51   /* Guest paused barrier ack */
 } GBALinkPacketType;
 
 /* Packet Header (Fixed 8 Bytes) */
@@ -52,8 +56,9 @@ typedef struct {
     uint8_t  assigned_id;
     uint8_t  total_players;
     uint8_t  turbo_multiplier; /* Default e.g. 2 or 3 */
-    uint8_t  flags;
+    uint8_t  flags;            /* bit 0 = turbo_active, bit 1 = is_paused */
     char     host_name[32];
+    uint32_t host_frame;
 } GBAPacketWelcome;
 
 /* PKT_SIO_MULTI Payload (16-bit multiplayer transfer) */
@@ -83,17 +88,41 @@ typedef struct {
     uint64_t timestamp_us;
 } GBAPacketPingPong;
 
-/* PKT_PAUSE_SYNC Payload - synchronize pause state between host/guest */
+/* PKT_FRAME_SYNC / PKT_FRAME_ACK Payloads */
 typedef struct {
-    uint8_t is_paused;  /* 1 = pause, 0 = resume */
+    uint32_t frame_id;
+    uint8_t  is_turbo;
+    uint8_t  multiplier;
+    uint8_t  is_paused;
+    uint8_t  flags;      /* bit 0 = sio_multi active */
+} GBAPacketFrameSync;
+
+typedef struct {
+    uint32_t frame_id;
+    uint16_t local_send_data;
+    uint16_t siocnt;
+    uint8_t  ready;
+} GBAPacketFrameAck;
+
+/* PKT_PAUSE_SYNC / PKT_PAUSE_ACK Payloads */
+typedef struct {
+    uint8_t  is_paused;  /* 1 = pause, 0 = resume */
+    uint32_t frame_id;
 } GBAPacketPauseSync;
+
+typedef struct {
+    uint32_t frame_id;
+    uint8_t  is_paused;
+} GBAPacketPauseAck;
 
 /* PKT_SAVE_STATE Payload (meta packet, followed by blob chunks) */
 typedef struct {
     uint32_t slot;
-    uint32_t crc32;      /* crc32 of the compressed blob */
-    uint32_t data_size;  /* compressed blob size */
-    uint32_t raw_size;   /* decompressed size (exact uncompress target) */
+    uint32_t crc32;            /* crc32 of the compressed blob */
+    uint32_t data_size;        /* compressed blob size */
+    uint32_t raw_size;         /* decompressed size (exact uncompress target) */
+    uint32_t frame_id;         /* lockstep frame counter at save point */
+    uint32_t transfer_counter; /* SIO transfer counter at save point */
     /* Compressed data follows in PKT_SAVE_STATE chunks (own headers) */
 } GBAPacketSaveState;
 
@@ -103,7 +132,16 @@ typedef struct {
     uint32_t crc32;
     uint32_t data_size;
     uint32_t raw_size;
+    uint32_t frame_id;
+    uint32_t transfer_counter;
 } GBAPacketLoadState;
+
+typedef struct {
+    uint32_t frame_id;
+    uint8_t  kind;       /* 0 = save sync, 1 = load sync */
+    uint8_t  ok;
+    uint16_t pad;
+} GBAPacketStateAck;
 
 #define GBA_LINK_MAX_STATE_SIZE (8u * 1024u * 1024u)
 #define GBA_LINK_STATE_CHUNK 32768u

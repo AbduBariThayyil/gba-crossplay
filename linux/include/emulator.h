@@ -41,6 +41,10 @@ const char* gba_emulator_get_title(const GBAEmulator* emu);
 /* ROM CRC32 */
 uint32_t gba_emulator_get_crc32(const GBAEmulator* emu);
 
+/* Live GBA core access for the read-only companion RAM reader.
+ * Returns an opaque pointer (struct GBA* in mGBA headers); NULL if unready. */
+void* gba_emulator_get_gba(const GBAEmulator* emu);
+
 /* Savestates (Slot 1-9) */
 bool gba_emulator_save_state(GBAEmulator* emu, int slot);
 bool gba_emulator_load_state(GBAEmulator* emu, int slot);
@@ -54,6 +58,11 @@ bool gba_emulator_load_multiplayer_state(GBAEmulator* emu, int slot);
 bool gba_emulator_rewind_step(GBAEmulator* emu);
 float gba_emulator_get_rewind_fill(const GBAEmulator* emu);
 void gba_emulator_configure_rewind(GBAEmulator* emu, int minutes, int interval_frames);
+void gba_emulator_set_persistence(GBAEmulator* emu, bool resume_on_start, bool persistent_rewind);
+bool gba_emulator_save_resume_state(GBAEmulator* emu);
+bool gba_emulator_load_resume_state(GBAEmulator* emu);
+bool gba_emulator_save_rewind_buffer(const GBAEmulator* emu);
+bool gba_emulator_load_rewind_buffer(GBAEmulator* emu);
 void gba_emulator_flush_save(GBAEmulator* emu);
 void gba_emulator_reset_reload_save(GBAEmulator* emu);
 
@@ -61,6 +70,8 @@ void gba_emulator_reset_reload_save(GBAEmulator* emu);
 void gba_emulator_set_network(GBAEmulator* emu, int socket_fd, uint8_t player_id);
 void gba_emulator_disconnect_network(GBAEmulator* emu);
 int  gba_emulator_get_socket(const GBAEmulator* emu);
+uint8_t gba_emulator_get_player_id(const GBAEmulator* emu);
+void gba_emulator_set_paused(GBAEmulator* emu, bool paused);
 
 #ifdef __cplusplus
 }

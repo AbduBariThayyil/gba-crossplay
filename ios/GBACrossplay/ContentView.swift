@@ -53,6 +53,9 @@ struct ContentView: View {
     @AppStorage("cfg_fill_screen") private var fillScreen: Bool = false
     @AppStorage("cfg_rewind_min") private var rewindMinutes: Int = 10
     @AppStorage("cfg_rewind_step") private var rewindStepFrames: Int = 10
+    @AppStorage("cfg_rewind_speed") private var rewindSpeed: Int = 2
+    @AppStorage("cfg_resume_on_start") private var resumeOnStart: Bool = true
+    @AppStorage("cfg_persistent_rewind") private var persistentRewind: Bool = false
 
     @State private var hasLoadedROM: Bool = false
     @State private var isShowingLobby: Bool = false
@@ -86,7 +89,7 @@ struct ContentView: View {
                 }
 
                 VStack(spacing: 8) {
-                    topBar
+                    topBar(isLandscape: isLandscape)
 
                     if !hasLoadedROM {
                         homeMenuView
@@ -104,6 +107,8 @@ struct ContentView: View {
                         VirtualGamepad(
                             layout: gamepadLayout,
                             isEditingLayout: $isEditingLayout,
+                            isLandscape: isLandscape,
+                            isClientLocked: bridgeObserver.isConnected && !EmulatorBridge.shared.isHost,
                             onToast: { msg in showToast(msg) }
                         )
                         .padding(.bottom, isLandscape ? 8 : 12)
@@ -111,7 +116,7 @@ struct ContentView: View {
                 }
 
                 if isEditingLayout {
-                    remapOverlayBar
+                    remapOverlayBar(isLandscape: isLandscape)
                 }
 
                 if let banner = statusBanner {
@@ -147,6 +152,8 @@ struct ContentView: View {
         .onAppear {
             discovery.startScanning()
             EmulatorBridge.shared.configureRewindMinutes(Int32(rewindMinutes), intervalFrames: Int32(rewindStepFrames))
+            EmulatorBridge.shared.setRewindSpeed(Int32(rewindSpeed))
+            EmulatorBridge.shared.setPersistenceResumeOnStart(resumeOnStart, persistentRewind: persistentRewind)
             EmulatorBridge.shared.setAutoSaveIntervalSec(5)
             ensureDocumentsFolderVisible()
             refreshROMFiles()
@@ -225,7 +232,7 @@ struct ContentView: View {
         }
     }
 
-    private var topBar: some View {
+    private func topBar(isLandscape: Bool) -> some View {
         HStack(spacing: 10) {
             Menu {
                 Button {
@@ -249,15 +256,17 @@ struct ContentView: View {
 
                 if EmulatorBridge.shared.isHostOrSinglePlayer {
                     Button {
-                        let ok = EmulatorBridge.shared.saveStateSlot(1)
-                        showToast(ok ? "Save slot 1" : "Save Failed")
+                        EmulatorBridge.shared.saveStateSlotAsync(1) { ok in
+                            showToast(ok ? "Save slot 1" : "Save Failed")
+                        }
                     } label: {
                         Label("Save slot 1", systemImage: "square.and.arrow.down")
                     }
 
                     Button {
-                        let ok = EmulatorBridge.shared.loadStateSlot(1)
-                        showToast(ok ? "Load slot 1" : "Slot 1 Empty")
+                        EmulatorBridge.shared.loadStateSlotAsync(1) { ok in
+                            showToast(ok ? "Load slot 1" : "Slot 1 Empty")
+                        }
                     } label: {
                         Label("Load slot 1", systemImage: "arrow.uturn.down.circle")
                     }
@@ -266,15 +275,17 @@ struct ContentView: View {
                         Divider()
 
                         Button {
-                            let ok = EmulatorBridge.shared.saveMultiplayerStateSlot(1)
-                            showToast(ok ? "MP Save slot 1 synced" : "MP Save Failed")
+                            EmulatorBridge.shared.saveMultiplayerStateSlotAsync(1) { ok in
+                                showToast(ok ? "MP Save slot 1 synced" : "MP Save Failed")
+                            }
                         } label: {
                             Label("MP Save slot 1 (Synced)", systemImage: "square.and.arrow.down.on.square")
                         }
 
                         Button {
-                            let ok = EmulatorBridge.shared.loadMultiplayerStateSlot(1)
-                            showToast(ok ? "MP Load slot 1 synced" : "MP Slot 1 Empty")
+                            EmulatorBridge.shared.loadMultiplayerStateSlotAsync(1) { ok in
+                                showToast(ok ? "MP Load slot 1 synced" : "MP Slot 1 Empty")
+                            }
                         } label: {
                             Label("MP Load slot 1 (Synced)", systemImage: "arrow.uturn.down.square")
                         }
@@ -300,7 +311,7 @@ struct ContentView: View {
                 Divider()
 
                 Button {
-                    enterRemapMode()
+                    enterRemapMode(isLandscape: isLandscape)
                 } label: {
                     Label("Remap Controls", systemImage: "arrow.up.left.and.arrow.down.right")
                 }
@@ -374,10 +385,10 @@ struct ContentView: View {
         .padding(.top, 8)
     }
 
-    private var remapOverlayBar: some View {
+    private func remapOverlayBar(isLandscape: Bool) -> some View {
         VStack {
             HStack(spacing: 10) {
-                Text("Remap")
+                Text("Remap (\(isLandscape ? "Land" : "Port"))")
                     .font(.caption.bold())
                     .foregroundColor(.black)
 
@@ -397,7 +408,7 @@ struct ContentView: View {
                 }
 
                 Button("Reset") {
-                    gamepadLayout.resetToDefaults()
+                    gamepadLayout.resetToDefaults(isLandscape: isLandscape)
                 }
                 .font(.caption.bold())
                 .padding(.horizontal, 10)
@@ -443,11 +454,13 @@ struct ContentView: View {
     private var buttonPickerPopover: some View {
         NavigationView {
             List {
-                Toggle("Rewind (REW)", isOn: $gamepadLayout.showRewind)
-                Toggle("Spam (SPAM)", isOn: $gamepadLayout.showSpam)
-                Toggle("Turbo (TURBO)", isOn: $gamepadLayout.showTurbo)
-                Toggle("Quick Save (QS)", isOn: $gamepadLayout.showQuickSave)
-                Toggle("Quick Load (QL)", isOn: $gamepadLayout.showQuickLoad)
+                Toggle("Rewind", isOn: $gamepadLayout.showRewind)
+                Toggle("Spam Picker", isOn: $gamepadLayout.showSpam)
+                Toggle("Spam A", isOn: $gamepadLayout.showSpamA)
+                Toggle("Spam B", isOn: $gamepadLayout.showSpamB)
+                Toggle("Turbo (FF)", isOn: $gamepadLayout.showTurbo)
+                Toggle("Quick Save", isOn: $gamepadLayout.showQuickSave)
+                Toggle("Quick Load", isOn: $gamepadLayout.showQuickLoad)
                 Toggle("L Shoulder", isOn: $gamepadLayout.showL)
                 Toggle("R Shoulder", isOn: $gamepadLayout.showR)
                 Toggle("Start", isOn: $gamepadLayout.showStart)
@@ -456,7 +469,7 @@ struct ContentView: View {
             .navigationTitle("Buttons")
             .navigationBarItems(trailing: Button("Done") { isShowingButtonPicker = false })
         }
-        .frame(minWidth: 280, minHeight: 380)
+        .frame(minWidth: 280, minHeight: 420)
     }
 
     private var librarySheet: some View {
@@ -613,12 +626,37 @@ struct ContentView: View {
                     .onChange(of: rewindStepFrames) { val in
                         EmulatorBridge.shared.configureRewindMinutes(Int32(rewindMinutes), intervalFrames: Int32(val))
                     }
+
+                    Picker("Rewind Speed", selection: $rewindSpeed) {
+                        Text("0.5x").tag(1)
+                        Text("1x (Default)").tag(2)
+                        Text("2x").tag(3)
+                        Text("4x").tag(4)
+                        Text("8x").tag(5)
+                    }
+                    .onChange(of: rewindSpeed) { val in
+                        EmulatorBridge.shared.setRewindSpeed(Int32(val))
+                    }
                 }
 
-                Section(header: Text("Controls")) {
+                Section(header: Text("Persistence")) {
+                    Toggle("Resume Where App Quit", isOn: $resumeOnStart)
+                        .onChange(of: resumeOnStart) { val in
+                            EmulatorBridge.shared.setPersistenceResumeOnStart(val, persistentRewind: persistentRewind)
+                        }
+                    Toggle("Persistent Rewind Buffer", isOn: $persistentRewind)
+                        .onChange(of: persistentRewind) { val in
+                            EmulatorBridge.shared.setPersistenceResumeOnStart(resumeOnStart, persistentRewind: val)
+                        }
+                }
+
+                Section(header: Text("Controls (Saved Per Rotation)")) {
+                    Toggle("Show Spam A Button", isOn: $gamepadLayout.showSpamA)
+                    Toggle("Show Spam B Button", isOn: $gamepadLayout.showSpamB)
                     Button("Remap / Add / Remove Controls") {
                         isShowingSettings = false
-                        enterRemapMode()
+                        let land = UIScreen.main.bounds.width > UIScreen.main.bounds.height
+                        enterRemapMode(isLandscape: land)
                     }
                 }
             }
@@ -627,8 +665,8 @@ struct ContentView: View {
         }
     }
 
-    private func enterRemapMode() {
-        layoutSnapshot = gamepadLayout.captureSnapshot()
+    private func enterRemapMode(isLandscape: Bool) {
+        layoutSnapshot = gamepadLayout.captureSnapshot(isLandscape: isLandscape)
         isEditingLayout = true
     }
 
@@ -690,6 +728,9 @@ struct ContentView: View {
     }
 
     private func loadROM(url: URL) {
+        EmulatorBridge.shared.configureRewindMinutes(Int32(rewindMinutes), intervalFrames: Int32(rewindStepFrames))
+        EmulatorBridge.shared.setRewindSpeed(Int32(rewindSpeed))
+        EmulatorBridge.shared.setPersistenceResumeOnStart(resumeOnStart, persistentRewind: persistentRewind)
         if EmulatorBridge.shared.loadROM(atPath: url.path) {
             loadedROMName = EmulatorBridge.shared.gameTitle
             hasLoadedROM = true

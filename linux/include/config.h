@@ -30,6 +30,8 @@ typedef struct {
     SDL_Keycode key_quickload;
     SDL_Keycode key_spam_mod;
     SDL_Keycode key_hold_spam;
+    SDL_Keycode key_rewind_slower;
+    SDL_Keycode key_rewind_faster;
 
     /* Gamepad Button Mappings */
     SDL_GameControllerButton pad_a;
@@ -48,7 +50,10 @@ typedef struct {
     bool dark_mode;
     int rewind_minutes;         /* 0 = off, default 10 */
     int rewind_interval_frames; /* default 10 */
+    int rewind_speed;           /* 1=0.5x, 2=1x, 3=2x, 4=4x, 5=8x */
     int save_interval_sec;      /* 0 = exit only, default 5 */
+    bool resume_on_start;       /* auto-load slot 0 on launch */
+    bool persistent_rewind;     /* persist rewind buffer across restarts */
 } GBAConfig;
 
 void gba_config_load_defaults(GBAConfig* cfg);

@@ -136,7 +136,10 @@ void gba_hud_init(GBAHUDState* state) {
     state->turbo_multiplier = 3;
     state->rewind_minutes = 10;
     state->rewind_interval_frames = 10;
+    state->rewind_speed = 2;
     state->save_interval_sec = 5;
+    state->resume_on_start = true;
+    state->persistent_rewind = false;
 }
 
 void gba_hud_show_toast(GBAHUDState* state, const char* msg, SDL_Color color, uint32_t duration_ms) {
@@ -212,12 +215,18 @@ void gba_hud_draw(SDL_Renderer* renderer, int window_w, int window_h, const GBAH
         draw_string(renderer, "[1-9/Q] Save  [F1-F9/E] Load  [Ctrl+Z] Undo  [`] Rew  [Shift+Btn] Spam  [ESC] Menu",
                     14, window_h - 22, 1, (SDL_Color){ 166, 173, 200, 220 });
     } else if (state->is_rewinding) {
-        SDL_Rect badge = { window_w - 116, 12, 104, 26 };
+        static const char* const rsp_lbl[] = { "0.5x", "1x", "2x", "4x", "8x" };
+        int ri = state->rewind_speed - 1;
+        if (ri < 0 || ri > 4) ri = 1;
+        char rtxt[32];
+        snprintf(rtxt, sizeof(rtxt), "<< REW %s", rsp_lbl[ri]);
+        int rw = (int)strlen(rtxt) * 16 + 16;
+        SDL_Rect badge = { window_w - rw - 12, 12, rw, 26 };
         SDL_SetRenderDrawColor(renderer, 203, 166, 247, 225); /* Mauve for Rewind */
         SDL_RenderFillRect(renderer, &badge);
         SDL_SetRenderDrawColor(renderer, 249, 226, 175, 255);
         SDL_RenderDrawRect(renderer, &badge);
-        draw_string(renderer, "<< REW", window_w - 108, 17, 2, (SDL_Color){ 17, 17, 27, 255 });
+        draw_string(renderer, rtxt, window_w - rw - 4, 17, 2, (SDL_Color){ 17, 17, 27, 255 });
 
         /* Rewind Buffer Progress Bar */
         int bar_w = 160;
@@ -285,8 +294,8 @@ void gba_hud_draw(SDL_Renderer* renderer, int window_w, int window_h, const GBAH
         SDL_RenderFillRect(renderer, &dim);
 
         /* Centered Menu Card */
-        int menu_w = 640;
-        int menu_h = 370;
+        int menu_w = 660;
+        int menu_h = 468;
         int menu_x = (window_w - menu_w) / 2;
         int menu_y = (window_h - menu_h) / 2;
 
@@ -312,7 +321,10 @@ void gba_hud_draw(SDL_Renderer* renderer, int window_w, int window_h, const GBAH
         char turbo_buf[64];
         char rew_len_buf[64];
         char rew_step_buf[64];
+        char rew_spd_buf[64];
         char save_int_buf[64];
+        char resume_buf[64];
+        char persist_rew_buf[64];
 
         if (state->net_mode == GBA_NET_SINGLE_PLAYER) {
             if (state->mp_action_mode == 0) {
@@ -335,18 +347,27 @@ void gba_hud_draw(SDL_Renderer* renderer, int window_w, int window_h, const GBAH
             snprintf(rew_len_buf, sizeof(rew_len_buf), "Rewind Limit: < %d min >", state->rewind_minutes);
         }
         snprintf(rew_step_buf, sizeof(rew_step_buf), "Rewind Step:  < %d frames >", state->rewind_interval_frames);
+        static const char* const rew_spd_names[] = { "0.5x", "1x", "2x", "4x", "8x" };
+        int rsp_idx = state->rewind_speed - 1;
+        if (rsp_idx < 0 || rsp_idx > 4) rsp_idx = 1;
+        snprintf(rew_spd_buf, sizeof(rew_spd_buf), "Rewind Speed: < %s >", rew_spd_names[rsp_idx]);
         if (state->save_interval_sec <= 0) {
             snprintf(save_int_buf, sizeof(save_int_buf), "Auto-Save:    < Exit Only >");
         } else {
             snprintf(save_int_buf, sizeof(save_int_buf), "Auto-Save:    < Every %ds >", state->save_interval_sec);
         }
+        snprintf(resume_buf, sizeof(resume_buf), "Auto-Resume:  < %s >", state->resume_on_start ? "ON" : "OFF");
+        snprintf(persist_rew_buf, sizeof(persist_rew_buf), "Keep Rewind:  < %s >", state->persistent_rewind ? "ON (Disk)" : "OFF (RAM)");
 
         labels[MENU_RESUME] = "Resume Game";
         labels[MENU_MULTIPLAYER] = mp_buf;
         labels[MENU_TURBO_SPEED] = turbo_buf;
         labels[MENU_REWIND_LEN] = rew_len_buf;
         labels[MENU_REWIND_STEP] = rew_step_buf;
+        labels[MENU_REWIND_SPEED] = rew_spd_buf;
         labels[MENU_SAVE_INTERVAL] = save_int_buf;
+        labels[MENU_RESUME_ON_START] = resume_buf;
+        labels[MENU_PERSISTENT_REWIND] = persist_rew_buf;
         labels[MENU_CONTROLS] = "Controls:     < Remap Keys >";
         labels[MENU_QUIT] = "Quit Emulator";
 
@@ -385,9 +406,10 @@ void gba_hud_draw(SDL_Renderer* renderer, int window_w, int window_h, const GBAH
         /* Controls Remap Sub-Panel */
         if (state->controls_open) {
             int cw = 540;
-            int ch = 512;
+            int ch = 556;
             int cx = (window_w - cw) / 2;
             int cy = (window_h - ch) / 2;
+            if (cy < 4) cy = 4;
             SDL_Rect ccard = { cx, cy, cw, ch };
             SDL_SetRenderDrawColor(renderer, 24, 24, 37, 252);
             SDL_RenderFillRect(renderer, &ccard);
@@ -398,9 +420,9 @@ void gba_hud_draw(SDL_Renderer* renderer, int window_w, int window_h, const GBAH
             int ctw = (int)strlen(ctitle) * 16;
             draw_string(renderer, ctitle, cx + (cw - ctw) / 2, cy + 14, 2, (SDL_Color){ 137, 180, 250, 255 });
 
-            int rstart = cy + 52;
+            int rstart = cy + 48;
             int rline = 26;
-            for (int i = 0; i < 16; i++) {
+            for (int i = 0; i < 18; i++) {
                 int ry = rstart + i * rline;
                 bool sel = (i == state->controls_selected);
                 if (sel) {

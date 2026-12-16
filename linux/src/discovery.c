@@ -39,9 +39,14 @@ static void* beacon_worker(void* arg) {
 
     char hostname[64] = "ArchLinux";
     gethostname(hostname, sizeof(hostname) - 1);
+    /* ':' is the beacon field separator; keep device name and title safe. */
+    for (char* p = hostname; *p; p++) if (*p == ':') *p = '-';
+    char clean_title[32];
+    snprintf(clean_title, sizeof(clean_title), "%s", g_beacon_title);
+    for (char* p = clean_title; *p; p++) if (*p == ':') *p = '-';
 
     char msg[128];
-    snprintf(msg, sizeof(msg), "GBALINK:HOST:%s:%s:%u", hostname, g_beacon_title, g_beacon_port);
+    snprintf(msg, sizeof(msg), "GBALINK:HOST:%s:%s:%u", hostname, clean_title, g_beacon_port);
 
     while (g_beacon_running) {
         sendto(fd, msg, strlen(msg), 0, (struct sockaddr*)&addr, sizeof(addr));

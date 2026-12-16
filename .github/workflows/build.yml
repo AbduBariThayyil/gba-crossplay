@@ -24,7 +24,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libsdl2-dev libpng-dev zlib1g-dev libmgba-dev
+          sudo apt-get install -y build-essential libsdl2-dev libsdl2-ttf-dev libpng-dev zlib1g-dev libmgba-dev
 
       - name: Build Linux client
         run: make -C linux
@@ -276,6 +276,24 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY='' \
             build
+
+      - name: Package & upload unsigned IPA
+        if: success()
+        run: |
+          APP_PATH=$(find ios-build/Build/Products -name 'GBACrossplay.app' -type d | head -1)
+          echo "Found app bundle: $APP_PATH"
+          mkdir -p ipa_stage/Payload
+          cp -R "$APP_PATH" ipa_stage/Payload/
+          (cd ipa_stage && zip -qr ../GBACrossplay-ios-unsigned.ipa Payload)
+          ls -lh GBACrossplay-ios-unsigned.ipa
+
+      - name: Upload iOS IPA artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gba-crossplay-ios-unsigned
+          path: GBACrossplay-ios-unsigned.ipa
+          retention-days: 30
 
       - name: Upload iOS build log on failure
         if: failure()

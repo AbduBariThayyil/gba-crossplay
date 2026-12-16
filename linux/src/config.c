@@ -40,6 +40,8 @@ void gba_config_load_defaults(GBAConfig* cfg) {
     cfg->key_quickload = SDLK_e;
     cfg->key_spam_mod = SDLK_LSHIFT;
     cfg->key_hold_spam = SDLK_LCTRL;
+    cfg->key_rewind_slower = SDLK_MINUS;
+    cfg->key_rewind_faster = SDLK_EQUALS;
 
     /* Gamepad Defaults */
     cfg->pad_a = SDL_CONTROLLER_BUTTON_A;
@@ -57,7 +59,10 @@ void gba_config_load_defaults(GBAConfig* cfg) {
     cfg->dark_mode = true;
     cfg->rewind_minutes = 10;
     cfg->rewind_interval_frames = 10;
+    cfg->rewind_speed = 2;
     cfg->save_interval_sec = 5;
+    cfg->resume_on_start = true;
+    cfg->persistent_rewind = false;
 }
 
 bool gba_config_save_file(const GBAConfig* cfg, const char* path) {
@@ -98,14 +103,19 @@ bool gba_config_save_file(const GBAConfig* cfg, const char* path) {
     fprintf(fp, "key_quicksave=%s\n", SDL_GetKeyName(cfg->key_quicksave));
     fprintf(fp, "key_quickload=%s\n", SDL_GetKeyName(cfg->key_quickload));
     fprintf(fp, "key_spam_mod=%s\n", SDL_GetKeyName(cfg->key_spam_mod));
-    fprintf(fp, "key_hold_spam=%s\n\n", SDL_GetKeyName(cfg->key_hold_spam));
+    fprintf(fp, "key_hold_spam=%s\n", SDL_GetKeyName(cfg->key_hold_spam));
+    fprintf(fp, "key_rewind_slower=%s\n", SDL_GetKeyName(cfg->key_rewind_slower));
+    fprintf(fp, "key_rewind_faster=%s\n\n", SDL_GetKeyName(cfg->key_rewind_faster));
 
     fprintf(fp, "[Settings]\n");
     fprintf(fp, "turbo_multiplier=%u\n", cfg->turbo_multiplier);
     fprintf(fp, "dark_mode=%s\n", cfg->dark_mode ? "true" : "false");
     fprintf(fp, "rewind_minutes=%d\n", cfg->rewind_minutes);
     fprintf(fp, "rewind_interval_frames=%d\n", cfg->rewind_interval_frames);
+    fprintf(fp, "rewind_speed=%d\n", cfg->rewind_speed);
     fprintf(fp, "save_interval_sec=%d\n", cfg->save_interval_sec);
+    fprintf(fp, "resume_on_start=%s\n", cfg->resume_on_start ? "true" : "false");
+    fprintf(fp, "persistent_rewind=%s\n", cfg->persistent_rewind ? "true" : "false");
 
     fclose(fp);
     return true;
@@ -159,11 +169,18 @@ bool gba_config_load_file(GBAConfig* cfg, const char* path) {
         else if (strcmp(key, "key_quickload") == 0) cfg->key_quickload = SDL_GetKeyFromName(val);
         else if (strcmp(key, "key_spam_mod") == 0) cfg->key_spam_mod = SDL_GetKeyFromName(val);
         else if (strcmp(key, "key_hold_spam") == 0) cfg->key_hold_spam = SDL_GetKeyFromName(val);
+        else if (strcmp(key, "key_rewind_slower") == 0) cfg->key_rewind_slower = SDL_GetKeyFromName(val);
+        else if (strcmp(key, "key_rewind_faster") == 0) cfg->key_rewind_faster = SDL_GetKeyFromName(val);
         else if (strcmp(key, "turbo_multiplier") == 0) cfg->turbo_multiplier = (uint8_t)atoi(val);
         else if (strcmp(key, "dark_mode") == 0) cfg->dark_mode = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
         else if (strcmp(key, "rewind_minutes") == 0) cfg->rewind_minutes = atoi(val);
         else if (strcmp(key, "rewind_interval_frames") == 0) cfg->rewind_interval_frames = atoi(val);
-        else if (strcmp(key, "save_interval_sec") == 0) cfg->save_interval_sec = atoi(val);
+        else if (strcmp(key, "rewind_speed") == 0) {
+            int sp = atoi(val);
+            if (sp >= 1 && sp <= 5) cfg->rewind_speed = sp;
+        } else if (strcmp(key, "save_interval_sec") == 0) cfg->save_interval_sec = atoi(val);
+        else if (strcmp(key, "resume_on_start") == 0) cfg->resume_on_start = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+        else if (strcmp(key, "persistent_rewind") == 0) cfg->persistent_rewind = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
     }
 
     fclose(fp);

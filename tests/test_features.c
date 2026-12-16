@@ -1,13 +1,31 @@
 #include "../linux/include/emulator.h"
+#include "../linux/include/audio.h"
 #include "../linux/include/hud.h"
 #include "../core/link_protocol.h"
 
 #include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/socket.h>
+
+struct GuestPumpCtx {
+    GBAEmulator* emu;
+    atomic_bool stop;
+};
+
+static void* guest_pump_thread(void* arg) {
+    struct GuestPumpCtx* ctx = (struct GuestPumpCtx*)arg;
+    while (!atomic_load(&ctx->stop)) {
+        gba_emulator_process_network(ctx->emu);
+        usleep(500);
+    }
+    return NULL;
+}
 
 static void create_test_rom(const char* path) {
     FILE* f = fopen(path, "wb");
@@ -80,9 +98,36 @@ int main() {
     assert(gba_emulator_save_state(emu, 1));
     assert(gba_emulator_undo_last_state_op(emu) == 2 && "Undo last save must return 2");
 
-    printf("[TEST] Testing reset + reload save...\n");
+    printf("[TEST] Testing reset + reload save preserves rewind buffer...\n");
+    for (int i = 0; i < 20; i++) {
+        gba_emulator_step_frame(emu);
+    }
+    float fill_before_reset = gba_emulator_get_rewind_fill(emu);
+    assert(fill_before_reset > 0.0f && "Rewind fill must be > 0 before reset");
     gba_emulator_reset_reload_save(emu);
+    assert(gba_emulator_get_rewind_fill(emu) >= fill_before_reset && "Reset must not wipe rewind buffer");
+    assert(gba_emulator_rewind_step(emu) && "Rewind after reset must still work");
     gba_emulator_step_frame(emu);
+
+    printf("[TEST] Testing persistent rewind (.rwb) & slot-0 resume state...\n");
+    for (int i = 0; i < 15; i++) gba_emulator_step_frame(emu);
+    assert(gba_emulator_save_resume_state(emu));
+    assert(gba_emulator_save_rewind_buffer(emu));
+    assert(gba_emulator_load_resume_state(emu));
+    gba_emulator_destroy(emu);
+
+    emu = gba_emulator_create(rom_path, 0, -1);
+    assert(emu != NULL);
+    assert(gba_emulator_get_rewind_fill(emu) == 0.0f);
+    assert(gba_emulator_load_rewind_buffer(emu));
+    assert(gba_emulator_get_rewind_fill(emu) > 0.0f && "Loaded .rwb must restore rewind history");
+    assert(gba_emulator_load_resume_state(emu) && "Slot-0 resume load must succeed");
+
+    printf("[TEST] Testing audio resampler speed scaling & clear...\n");
+    gba_audio_set_speed(0.75f);
+    gba_audio_set_speed(0.50f);
+    gba_audio_set_speed(1.0f);
+    gba_audio_clear();
 
     printf("[TEST] Testing dynamic network mode switching...\n");
     int sv[2];
@@ -103,17 +148,35 @@ int main() {
     gba_emulator_set_network(emu, mp_sv[0], 0);
     gba_emulator_set_network(emu_mp_client, mp_sv[1], 1);
 
-    /* Host saves multiplayer state -> should sync to client */
+    /* Host saves/loads both regular & multiplayer state -> synced cleanly to Guest */
+    struct GuestPumpCtx pump_ctx = { .emu = emu_mp_client, .stop = false };
+    pthread_t pump_tid;
+    assert(pthread_create(&pump_tid, NULL, guest_pump_thread, &pump_ctx) == 0);
+
+    bool qs_saved = gba_emulator_save_state(emu, 2);
+    assert(qs_saved && "Host regular QS must succeed and sync in link mode");
+    bool qs_loaded = gba_emulator_load_state(emu, 2);
+    assert(qs_loaded && "Host regular QL must succeed and sync in link mode");
+
     bool mp_saved = gba_emulator_save_multiplayer_state(emu, 1);
     assert(mp_saved && "Host multiplayer save must succeed");
-    gba_emulator_process_network(emu_mp_client);
-
-    /* Host loads multiplayer state -> should sync to client */
     bool mp_loaded = gba_emulator_load_multiplayer_state(emu, 1);
     assert(mp_loaded && "Host multiplayer load must succeed");
-    gba_emulator_process_network(emu_mp_client);
 
-    /* Verify client cannot use multiplayer save/load (host only) */
+    /* Step both in lockstep during FF */
+    gba_turbo_set_local(gba_emulator_get_turbo(emu), true);
+    for (int f = 0; f < 6; f++) {
+        gba_emulator_step_frame(emu);
+        gba_emulator_step_frame(emu_mp_client);
+    }
+    gba_turbo_set_local(gba_emulator_get_turbo(emu), false);
+
+    atomic_store(&pump_ctx.stop, true);
+    pthread_join(pump_tid, NULL);
+
+    /* Verify client cannot use QS/QL or multiplayer save/load (host only) */
+    assert(!gba_emulator_save_state(emu_mp_client, 1) && "Client regular QS must fail");
+    assert(!gba_emulator_load_state(emu_mp_client, 1) && "Client regular QL must fail");
     bool client_save = gba_emulator_save_multiplayer_state(emu_mp_client, 1);
     assert(!client_save && "Client multiplayer save must fail");
     bool client_load = gba_emulator_load_multiplayer_state(emu_mp_client, 1);
@@ -133,6 +196,9 @@ int main() {
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, link_sv) == 0);
     GBAEmulator* emu_link_client = gba_emulator_create(rom_path, 1, link_sv[1]);
     assert(emu_link_client != NULL);
+    /* Regression: a socket passed as a CLI --join link is connected but
+       blocking; create() must make it non-blocking so recv never stalls. */
+    assert((fcntl(link_sv[1], F_GETFL, 0) & O_NONBLOCK) != 0);
     gba_emulator_set_network(emu, link_sv[0], 0);
     gba_emulator_set_network(emu_link_client, link_sv[1], 1);
 
