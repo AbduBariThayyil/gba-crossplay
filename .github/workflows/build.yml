@@ -175,7 +175,7 @@ jobs:
 
   build-mgba-ios:
     name: Build mGBA (iOS device)
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 45
     outputs:
       cache-key: ${{ steps.key.outputs.key }}
@@ -240,7 +240,7 @@ jobs:
   ios:
     name: iOS (compile-verify, unsigned)
     needs: build-mgba-ios
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
