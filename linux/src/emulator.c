@@ -6,6 +6,7 @@
 #include <mgba/core/core.h>
 #include <mgba/core/config.h>
 #include <mgba/core/interface.h>
+#include <mgba/core/log.h>
 #include <mgba/core/serialize.h>
 #include <mgba-util/vfs.h>
 #include <mgba/internal/gba/gba.h>
@@ -15,6 +16,7 @@
 #include <mgba/internal/gba/memory.h>
 
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -30,6 +32,24 @@
 struct CustomSIODriver {
     struct GBASIODriver d;
     struct GBAEmulator* emu;
+};
+
+/* mCoreInitConfig() installs a default stdout logger that runs on the core's
+ * hot path (BIOS/DMA/memory diagnostics on every frame), which both floods
+ * stdout and costs measurable CPU. Link_Boy has no log surfacing UI, so keep
+ * the mGBA core quiet unless a diagnostics logger is added later. */
+static void silent_mgba_log(struct mLogger* logger, int category,
+                            enum mLogLevel level, const char* format, va_list args) {
+    (void)logger;
+    (void)category;
+    (void)level;
+    (void)format;
+    (void)args;
+}
+
+static struct mLogger silent_mgba_logger = {
+    .log = silent_mgba_log,
+    .filter = NULL,
 };
 
 struct CustomAVStream {
@@ -897,6 +917,7 @@ GBAEmulator* gba_emulator_create(const char* rom_path, uint8_t player_id, int so
         return NULL;
     }
 
+    mLogSetDefaultLogger(&silent_mgba_logger);
     mCoreInitConfig(emu->core, "mgba");
     {
         /* Keep battery saves and save states out of the ROM folder:

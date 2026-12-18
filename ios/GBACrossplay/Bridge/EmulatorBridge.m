@@ -8,6 +8,7 @@
 
 #include <mgba/core/core.h>
 #include <mgba/core/interface.h>
+#include <mgba/core/log.h>
 #include <mgba/core/serialize.h>
 #include <mgba-util/vfs.h>
 #include <mgba/internal/gba/gba.h>
@@ -26,7 +27,23 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdarg.h>
 #include <zlib.h>
+
+/* Keep mGBA's default stdout logger off the frame hot path. */
+static void s_silent_mgba_log(struct mLogger* logger, int category,
+                              enum mLogLevel level, const char* format, va_list args) {
+    (void)logger;
+    (void)category;
+    (void)level;
+    (void)format;
+    (void)args;
+}
+
+static struct mLogger s_silent_mgba_logger = {
+    .log = s_silent_mgba_log,
+    .filter = NULL,
+};
 
 #define GBA_WIDTH  240
 #define GBA_HEIGHT 160
@@ -632,6 +649,7 @@ static void* s_beacon_worker(void* arg) {
         struct mCore* core = mCoreFind(cPath);
         if (!core) { pthread_mutex_unlock(&_coreMutex); return; }
 
+        mLogSetDefaultLogger(&s_silent_mgba_logger);
         mCoreInitConfig(core, "mgba");
         if (!core->init(core)) {
             core->deinit(core);
