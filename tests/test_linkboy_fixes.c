@@ -123,6 +123,47 @@ int main(void) {
         close(sv[0]); close(sv[1]);
         printf("[OK] lockstep & sync ack packet round-trips\n");
     }
+    /* 7. Oversized payloads are drained so the next header stays aligned */
+    {
+        int sv[2]; assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        uint8_t big[300]; memset(big, 0xA5, sizeof big);
+        assert(gba_link_send_packet(sv[0], PKT_SAVE_STATE, 0, big, sizeof big) == 0);
+        GBAPacketPingPong ping = { .timestamp_us = 0x1122334455667788ull };
+        assert(gba_link_send_packet(sv[0], PKT_PING, 1, &ping, sizeof ping) == 0);
+
+        GBALinkHeader hdr;
+        assert(gba_link_recv_header(sv[1], &hdr) == (int)sizeof hdr);
+        assert(hdr.type == PKT_SAVE_STATE && hdr.length == sizeof big);
+        uint8_t small[10];
+        assert(gba_link_recv_payload(sv[1], &hdr, small, sizeof small) == -3);
+
+        GBAPacketPingPong got;
+        assert(gba_link_recv_header(sv[1], &hdr) == (int)sizeof hdr);
+        assert(hdr.type == PKT_PING && hdr.length == sizeof got);
+        assert(gba_link_recv_payload(sv[1], &hdr, &got, sizeof got) == (int)sizeof got);
+        assert(got.timestamp_us == ping.timestamp_us);
+        close(sv[0]); close(sv[1]);
+        printf("[OK] oversized payload drained, framing stays aligned\n");
+    }
+    /* 8. State blob mismatch drains its offending chunk and stays aligned */
+    {
+        int sv[2]; assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        uint8_t junk[16]; memset(junk, 0x5A, sizeof junk);
+        assert(gba_link_send_packet(sv[0], PKT_LOAD_STATE, 0, junk, sizeof junk) == 0);
+        GBAPacketPingPong ping = { .timestamp_us = 99 };
+        assert(gba_link_send_packet(sv[0], PKT_PING, 1, &ping, sizeof ping) == 0);
+
+        uint8_t buf[64];
+        assert(gba_link_recv_state_blob(sv[1], PKT_SAVE_STATE, buf, sizeof buf, 64) == -2);
+        GBALinkHeader hdr;
+        GBAPacketPingPong got;
+        assert(gba_link_recv_header(sv[1], &hdr) == (int)sizeof hdr);
+        assert(hdr.type == PKT_PING);
+        assert(gba_link_recv_payload(sv[1], &hdr, &got, sizeof got) == (int)sizeof got);
+        assert(got.timestamp_us == 99);
+        close(sv[0]); close(sv[1]);
+        printf("[OK] state blob mismatch drains bad chunk\n");
+    }
     printf("All Link-Boy fix tests passed!\n");
     return 0;
 }

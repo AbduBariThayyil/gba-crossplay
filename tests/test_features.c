@@ -14,6 +14,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 
 struct GuestPumpCtx {
@@ -27,6 +28,35 @@ static void* guest_pump_thread(void* arg) {
         gba_emulator_process_network(ctx->emu);
         usleep(500);
     }
+    return NULL;
+}
+
+static bool wait_readable(int fd, int timeout_ms) {
+    struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+    int r = poll(&pfd, 1, timeout_ms);
+    return r > 0 && (pfd.revents & POLLIN);
+}
+
+/* Fake Guest for state-sync failure regression: acks the pause, then rejects
+ * the actual state-sync packet with ok=0. */
+struct StateAckFailCtx {
+    int fd;
+};
+
+static void* state_ack_fail_thread(void* arg) {
+    int fd = ((struct StateAckFailCtx*)arg)->fd;
+    GBALinkHeader hdr;
+    if (gba_link_recv_header(fd, &hdr) <= 0 || hdr.type != PKT_PAUSE_SYNC) return NULL;
+    GBAPacketPauseSync ps;
+    if (gba_link_recv_payload(fd, &hdr, &ps, sizeof ps) != (int)sizeof ps) return NULL;
+    GBAPacketPauseAck pa = { .frame_id = ps.frame_id, .is_paused = ps.is_paused };
+    if (gba_link_send_packet(fd, PKT_PAUSE_ACK, 1, &pa, sizeof pa) < 0) return NULL;
+
+    if (gba_link_recv_header(fd, &hdr) <= 0 || hdr.type != PKT_SAVE_STATE) return NULL;
+    GBAPacketSaveState ss;
+    if (gba_link_recv_payload(fd, &hdr, &ss, sizeof ss) != (int)sizeof ss) return NULL;
+    GBAPacketStateAck sa = { .frame_id = ss.frame_id, .kind = 0, .ok = 0 };
+    gba_link_send_packet(fd, PKT_STATE_ACK, 1, &sa, sizeof sa);
     return NULL;
 }
 
@@ -166,6 +196,14 @@ int main() {
     bool mp_loaded = gba_emulator_load_multiplayer_state(emu, 1);
     assert(mp_loaded && "Host multiplayer load must succeed");
 
+    /* Stop the Guest pump thread BEFORE the single-threaded lockstep section.
+     * The pump calls gba_emulator_process_network() concurrently with the main
+     * thread's step_frame -> the same Guest socket was read from two threads at
+     * once, splitting a packet header/payload pair between them and killing the
+     * session with a bogus "invalid magic" disconnect (~5% of runs). */
+    atomic_store(&pump_ctx.stop, true);
+    pthread_join(pump_tid, NULL);
+
     /* Step both in lockstep during FF */
     gba_turbo_set_local(gba_emulator_get_turbo(emu), true);
     for (int f = 0; f < 6; f++) {
@@ -173,9 +211,6 @@ int main() {
         gba_emulator_step_frame(emu_mp_client);
     }
     gba_turbo_set_local(gba_emulator_get_turbo(emu), false);
-
-    atomic_store(&pump_ctx.stop, true);
-    pthread_join(pump_tid, NULL);
 
     /* Host & Guest enter SIO_MULTI and exchange 16-bit MultiSIO words via mTiming.
      * Both emulators are stepped alternately on this thread (single-threaded,
@@ -372,9 +407,13 @@ int main() {
     assert(!client_load && "Client multiplayer load must fail");
 
     /* Verify multiplayer slots are separate from single player slots */
-    gba_emulator_save_state(emu, 1);
-    gba_emulator_save_multiplayer_state(emu, 1);
-    /* Both should succeed without conflict */
+    struct GuestPumpCtx final_pump = { .emu = emu_mp_client, .stop = false };
+    pthread_t final_pump_tid;
+    assert(pthread_create(&final_pump_tid, NULL, guest_pump_thread, &final_pump) == 0);
+    assert(gba_emulator_save_state(emu, 1));
+    assert(gba_emulator_save_multiplayer_state(emu, 1));
+    atomic_store(&final_pump.stop, true);
+    pthread_join(final_pump_tid, NULL);
 
     gba_emulator_destroy(emu_mp_client);
     close(mp_sv[0]);
@@ -408,6 +447,181 @@ int main() {
     gba_emulator_process_network(emu_link_client);
     assert(gba_emulator_get_socket(emu_link_client) == -1);
     gba_emulator_destroy(emu_link_client);
+
+    printf("[TEST] Testing disconnect mid-SIO-transfer clears BUSY/IRQ...\n");
+    {
+        int dsv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, dsv) == 0);
+        GBAEmulator* h = gba_emulator_create(rom_path, 0, -1);
+        GBAEmulator* g = gba_emulator_create(rom_path, 1, -1);
+        assert(h != NULL && g != NULL);
+        gba_emulator_set_network(h, dsv[0], 0);
+        gba_emulator_set_network(g, dsv[1], 1);
+        struct GBA* hg = (struct GBA*)gba_emulator_get_gba(h);
+        struct GBA* gg = (struct GBA*)gba_emulator_get_gba(g);
+        assert(hg != NULL && gg != NULL);
+
+        GBASIOWriteRCNT(&hg->sio, 0x0000);
+        GBASIOWriteSIOCNT(&hg->sio, 0x2002);
+        hg->memory.io[REG_SIOMLT_SEND >> 1] = 0x1234;
+        GBASIOWriteSIOCNT(&hg->sio, 0x6082);
+        assert((hg->sio.siocnt & 0x0080) != 0 && "Host BUSY must be set before disconnect");
+        gba_emulator_disconnect_network(h);
+        assert(gba_emulator_get_socket(h) == -1);
+        assert((hg->sio.siocnt & 0x00C0) == 0 && "Host BUSY/IRQ clear on mid-transfer disconnect");
+        assert((hg->sio.siocnt & 0x0008) != 0 && "Host SIO ready/idle bit set when unlinked");
+
+        GBASIOWriteRCNT(&gg->sio, 0x0000);
+        GBASIOWriteSIOCNT(&gg->sio, 0x2002);
+        gg->memory.io[REG_SIOMLT_SEND >> 1] = 0xBEEF;
+        GBASIOWriteSIOCNT(&gg->sio, 0x6082);
+        assert((gg->sio.siocnt & 0x0080) != 0 && "Guest BUSY must stay set awaiting Host word");
+        gba_emulator_disconnect_network(g);
+        assert(gba_emulator_get_socket(g) == -1);
+        assert((gg->sio.siocnt & 0x00C0) == 0 && "Guest BUSY/IRQ clear on mid-transfer disconnect");
+        assert((gg->sio.siocnt & 0x0008) != 0 && "Guest SIO ready/idle bit set when unlinked");
+
+        /* No stale SIO event should fire/hang after unlink. */
+        gba_emulator_step_frame(h);
+        gba_emulator_step_frame(g);
+        gba_emulator_destroy(h);
+        gba_emulator_destroy(g);
+    }
+
+    printf("[TEST] Testing malformed packets do not desync stream...\n");
+    {
+        int msv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, msv) == 0);
+        GBAEmulator* h = gba_emulator_create(rom_path, 0, -1);
+        assert(h != NULL);
+        gba_emulator_set_network(h, msv[0], 0);
+
+        /* Short payload, oversized payload, and unexpected Host-bound state
+         * metadata must all be drained/rejected without losing framing. */
+        assert(gba_link_send_packet(msv[1], PKT_SIO_MULTI, 1, "x", 1) == 0);
+        uint8_t big[1024];
+        memset(big, 0xCC, sizeof big);
+        assert(gba_link_send_packet(msv[1], PKT_SIO_MULTI, 1, big, sizeof big) == 0);
+        GBAPacketSaveState bogus;
+        memset(&bogus, 0, sizeof bogus);
+        bogus.slot = 1;
+        bogus.frame_id = 7;
+        assert(gba_link_send_packet(msv[1], PKT_SAVE_STATE, 1, &bogus, sizeof bogus) == 0);
+
+        GBAPacketPingPong ping = { .timestamp_us = 0xDEADBEEF12345678ull };
+        assert(gba_link_send_packet(msv[1], PKT_PING, 1, &ping, sizeof ping) == 0);
+        gba_emulator_process_network(h);
+        assert(gba_emulator_get_socket(h) >= 0 && "Malformed payloads must not drop link");
+        assert(wait_readable(msv[1], 500));
+        GBALinkHeader rh;
+        assert(gba_link_recv_header(msv[1], &rh) == (int)sizeof rh);
+        assert(rh.type == PKT_PONG);
+        GBAPacketPingPong got;
+        assert(gba_link_recv_payload(msv[1], &rh, &got, sizeof got) == (int)sizeof got);
+        assert(got.timestamp_us == ping.timestamp_us);
+        gba_emulator_destroy(h);
+        close(msv[1]);
+    }
+
+    printf("[TEST] Testing Guest state sync frame bound + ACK...\n");
+    {
+        int gsv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, gsv) == 0);
+        GBAEmulator* g = gba_emulator_create(rom_path, 1, -1);
+        assert(g != NULL);
+        gba_emulator_set_network(g, gsv[1], 1);
+        GBAPacketSaveState meta;
+        memset(&meta, 0, sizeof meta);
+        meta.slot = 2;
+        meta.frame_id = 100; /* Guest is 100 frames behind (> 16 catch-up bound) */
+        meta.transfer_counter = 77;
+        assert(gba_link_send_packet(gsv[0], PKT_SAVE_STATE, 0, &meta, sizeof meta) == 0);
+        gba_emulator_process_network(g);
+        assert(gba_emulator_get_socket(g) >= 0);
+
+        GBALinkHeader hdr;
+        GBAPacketHandshake hs;
+        assert(gba_link_recv_header(gsv[0], &hdr) == (int)sizeof hdr);
+        assert(hdr.type == PKT_HANDSHAKE);
+        assert(gba_link_recv_payload(gsv[0], &hdr, &hs, sizeof hs) == (int)sizeof hs);
+        GBAPacketStateAck ack;
+        assert(gba_link_recv_header(gsv[0], &hdr) == (int)sizeof hdr);
+        assert(hdr.type == PKT_STATE_ACK);
+        assert(gba_link_recv_payload(gsv[0], &hdr, &ack, sizeof ack) == (int)sizeof ack);
+        assert(ack.ok == 1 && ack.kind == 0 && ack.frame_id == 100);
+
+        /* Guest's SIO reply carries its frame_id: it must still be 0, not the
+         * Host's 100 (catch-up was skipped, so no faked frame progress). */
+        GBAPacketSIOMulti sio;
+        memset(&sio, 0, sizeof sio);
+        sio.transfer_id = 1;
+        sio.data[0] = 0x1234;
+        assert(gba_link_send_packet(gsv[0], PKT_SIO_MULTI, 0, &sio, sizeof sio) == 0);
+        gba_emulator_process_network(g);
+        assert(gba_link_recv_header(gsv[0], &hdr) == (int)sizeof hdr);
+        assert(hdr.type == PKT_SIO_MULTI);
+        GBAPacketSIOMulti rep;
+        assert(gba_link_recv_payload(gsv[0], &hdr, &rep, sizeof rep) == (int)sizeof rep);
+        assert(rep.frame_id == 0 && "Guest must not teleport frame_id when catch-up was skipped");
+        gba_emulator_destroy(g);
+        close(gsv[0]);
+    }
+
+    printf("[TEST] Testing failed Guest state ACK rejects sync + drops link...\n");
+    {
+        int asv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, asv) == 0);
+        GBAEmulator* h = gba_emulator_create(rom_path, 0, -1);
+        assert(h != NULL);
+        gba_emulator_set_network(h, asv[0], 0);
+        struct StateAckFailCtx ctx = { .fd = asv[1] };
+        pthread_t tid;
+        assert(pthread_create(&tid, NULL, state_ack_fail_thread, &ctx) == 0);
+        bool saved = gba_emulator_save_state(h, 2);
+        pthread_join(tid, NULL);
+        assert(!saved && "Host state sync must fail when Guest acks ok=0");
+        assert(gba_emulator_get_socket(h) == -1 && "Failed state sync must drop the link");
+        gba_emulator_destroy(h);
+        close(asv[1]);
+    }
+
+    printf("[TEST] Testing join-time Host snapshot state sync...\n");
+    {
+        int jsv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, jsv) == 0);
+        GBAEmulator* h = gba_emulator_create(rom_path, 0, -1);
+        assert(h != NULL);
+        for (int i = 0; i < 12; i++) gba_emulator_step_frame(h); /* mid-game */
+        struct GBA* hg = (struct GBA*)gba_emulator_get_gba(h);
+        assert(hg != NULL);
+        hg->memory.wram[0] = 0xCAFEBABEu;
+        gba_emulator_set_network(h, jsv[0], 0);
+
+        GBAEmulator* g = gba_emulator_create(rom_path, 1, -1);
+        assert(g != NULL);
+        struct GBA* gg = (struct GBA*)gba_emulator_get_gba(g);
+        assert(gg != NULL && gg->memory.wram[0] != 0xCAFEBABEu);
+        gba_emulator_set_network(g, jsv[1], 1);
+
+        /* Host handshake -> WELCOME + full snapshot; Guest loads it and acks. */
+        gba_emulator_process_network(h);
+        gba_emulator_process_network(g);
+        gba_emulator_process_network(h);
+        assert(gba_emulator_get_socket(h) >= 0 && gba_emulator_get_socket(g) >= 0);
+        assert(gg->memory.wram[0] == 0xCAFEBABEu && "Joining Guest must load Host snapshot state");
+
+        /* Snapshot ack must not break subsequent barrier-synced save/load. */
+        struct GuestPumpCtx pump = { .emu = g, .stop = false };
+        pthread_t pt;
+        assert(pthread_create(&pt, NULL, guest_pump_thread, &pump) == 0);
+        assert(gba_emulator_save_state(h, 1));
+        assert(gba_emulator_load_state(h, 1));
+        atomic_store(&pump.stop, true);
+        pthread_join(pt, NULL);
+
+        gba_emulator_destroy(h);
+        gba_emulator_destroy(g);
+    }
 
     printf("[TEST] Testing HUD state init & toast...\n");
     GBAHUDState hud;

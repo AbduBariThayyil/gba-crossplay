@@ -118,10 +118,29 @@ int gba_link_recv_header(int socket_fd, GBALinkHeader* hdr) {
     return (int)sizeof(GBALinkHeader);
 }
 
+/* Drain a payload we are not going to consume so the framing stream stays
+ * aligned. Bounded by the 16-bit header length and the existing recv timeout. */
+static int drain_payload(int socket_fd, size_t remaining) {
+    uint8_t scratch[512];
+    while (remaining > 0) {
+        size_t chunk = remaining > sizeof(scratch) ? sizeof(scratch) : remaining;
+        int r = recv_all_nb_safe(socket_fd, scratch, chunk, false);
+        if (r <= 0) return -1;
+        remaining -= (size_t)r;
+    }
+    return 0;
+}
+
 int gba_link_recv_payload(int socket_fd, const GBALinkHeader* hdr, void* buffer, size_t max_buf_len) {
     if (socket_fd < 0 || !hdr || !buffer) return -1;
     if (hdr->length == 0) return 0;
-    if (hdr->length > max_buf_len) return -3; /* Buffer too small */
+    if (hdr->length > max_buf_len) {
+        /* Caller's buffer is too small: discard the whole payload so the next
+         * header is still read from the right offset. Return -3 so the caller
+         * knows this packet was rejected. */
+        if (drain_payload(socket_fd, hdr->length) < 0) return -1;
+        return -3;
+    }
 
     int ret = recv_all_nb_safe(socket_fd, buffer, hdr->length, false);
     if (ret <= 0) return ret;
@@ -176,8 +195,14 @@ int gba_link_recv_state_blob(int socket_fd, GBALinkPacketType type, uint8_t* buf
         GBALinkHeader hdr;
         int r = gba_link_recv_header(socket_fd, &hdr);
         if (r <= 0) return -1;
-        if (hdr.type != (uint8_t)type) return -2;
-        if (hdr.length == 0 || got + hdr.length > blob_len) return -3;
+        if (hdr.type != (uint8_t)type) {
+            if (drain_payload(socket_fd, hdr.length) < 0) return -1;
+            return -2;
+        }
+        if (hdr.length == 0 || (size_t)hdr.length > (size_t)blob_len - got) {
+            if (drain_payload(socket_fd, hdr.length) < 0) return -1;
+            return -3;
+        }
         int pr = gba_link_recv_payload(socket_fd, &hdr, buffer + got, hdr.length);
         if (pr <= 0) return -1;
         got += (size_t)pr;

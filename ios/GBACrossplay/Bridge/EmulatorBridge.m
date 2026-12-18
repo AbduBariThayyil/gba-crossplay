@@ -127,13 +127,23 @@ struct IOSAVStream {
     bool _inRunFrame;
 
     bool _stateAckReceived;
+    bool _stateAckOk;
+    uint8_t _stateAckKind;
     uint32_t _stateAckFrame;
+    uint32_t _expectedStateAckFrame;
+    uint8_t _expectedStateAckKind;
+    bool _pendingSnapshotAck;
     bool _pauseAckReceived;
 }
 - (void)processNetworkPackets;
 - (int)sendPacketType:(GBALinkPacketType)type payload:(const void*)payload length:(uint16_t)len;
 - (void)sendFrameHeartbeat;
 - (void)syncSIORegistersClearBusy:(BOOL)clearBusy;
+- (void)resetSIOAfterUnlink;
+- (bool)recvExpected:(const GBALinkHeader*)hdr out:(void*)out size:(size_t)outSz;
+- (void)sendStateAckWithFrame:(uint32_t)frameId kind:(uint8_t)kind ok:(BOOL)ok;
+- (bool)sendHostStateSnapshot;
+- (bool)waitForStateAckMs:(int)timeoutMs;
 - (void)finishSIOTransferCyclesLate:(uint32_t)cyclesLate;
 - (void)pushAudioLeft:(int16_t)left right:(int16_t)right;
 - (uint16_t)handleSIOWriteAddress:(uint32_t)address value:(uint16_t)value;
@@ -334,7 +344,11 @@ static void* s_beacon_worker(void* arg) {
         _resumeOnStart = YES;
         _persistentRewind = NO;
         _emuQueue = dispatch_queue_create("cc.daudau.gba.crossplay.emu", DISPATCH_QUEUE_SERIAL);
-        pthread_mutex_init(&_coreMutex, NULL);
+        pthread_mutexattr_t coreAttr;
+        pthread_mutexattr_init(&coreAttr);
+        pthread_mutexattr_settype(&coreAttr, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&_coreMutex, &coreAttr);
+        pthread_mutexattr_destroy(&coreAttr);
         pthread_mutex_init(&_sendMutex, NULL);
         atomic_store(&_frontVideoIdx, 0);
 
@@ -433,6 +447,94 @@ static void* s_beacon_worker(void* arg) {
     if (clearBusy) siocnt &= ~0x00C0;
     _gba->sio.siocnt = siocnt;
     _gba->memory.io[REG_SIOCNT >> 1] = siocnt;
+}
+
+/* Leave the SIO unit idle/unlinked: BUSY/IRQ clear, ready high, timer
+ * cancelled. Otherwise a game disconnected mid-transfer waits forever. */
+- (void)resetSIOAfterUnlink {
+    if (!_gba) return;
+    if (mTimingIsScheduled(&_gba->timing, &_sioEvent)) {
+        mTimingDeschedule(&_gba->timing, &_sioEvent);
+    }
+    uint16_t cnt = _gba->sio.siocnt;
+    if ((cnt & 0x3000) == 0 && (_gba->memory.io[REG_SIOCNT >> 1] & 0x3000) != 0) {
+        cnt = _gba->memory.io[REG_SIOCNT >> 1];
+    }
+    cnt &= ~0x00F4; /* BUSY (0x80), IRQ (0x40), slave/ID bits (0x34) */
+    cnt |= 0x0008;
+    _gba->sio.siocnt = cnt;
+    _gba->memory.io[REG_SIOCNT >> 1] = cnt;
+    _gba->sio.rcnt |= 1;
+    _gba->memory.io[REG_SIOMULTI0 >> 1] = 0xFFFF;
+    _gba->memory.io[REG_SIOMULTI1 >> 1] = 0xFFFF;
+    _gba->memory.io[REG_SIOMULTI2 >> 1] = 0xFFFF;
+    _gba->memory.io[REG_SIOMULTI3 >> 1] = 0xFFFF;
+}
+
+- (bool)recvExpected:(const GBALinkHeader*)hdr out:(void*)out size:(size_t)outSz {
+    if (!hdr || !out || _socketFd < 0) return false;
+    int r = gba_link_recv_payload(_socketFd, hdr, out, outSz);
+    if (r == (int)outSz) return true;
+    if (r == -1 || (r == 0 && hdr->length > 0)) {
+        [self disconnect];
+    }
+    return false;
+}
+
+- (void)sendStateAckWithFrame:(uint32_t)frameId kind:(uint8_t)kind ok:(BOOL)ok {
+    if (_socketFd < 0) return;
+    GBAPacketStateAck ack = { .frame_id = frameId, .kind = kind, .ok = ok ? 1 : 0, .pad = 0 };
+    [self sendPacketType:PKT_STATE_ACK payload:&ack length:sizeof(ack)];
+}
+
+/* Full compressed Host snapshot sent on join so a mid-game Guest starts from
+ * the exact current game state instead of a fresh boot. */
+- (bool)sendHostStateSnapshot {
+    if (!_core || _socketFd < 0) return false;
+    struct VFile* mem = VFileMemChunk(NULL, 0);
+    if (!mem) return false;
+    uint8_t* raw = NULL;
+    uint8_t* comp = NULL;
+    bool ok = false;
+    if (mCoreSaveStateNamed(_core, mem, 0)) {
+        size_t rawLen = mem->size(mem);
+        if (rawLen > 0 && rawLen <= GBA_LINK_MAX_STATE_SIZE) {
+            raw = (uint8_t*)malloc(rawLen);
+            if (raw) {
+                mem->seek(mem, 0, SEEK_SET);
+                if (mem->read(mem, raw, rawLen) == (ssize_t)rawLen) {
+                    uLongf compLen = compressBound((uLong)rawLen);
+                    if (compLen <= GBA_LINK_MAX_STATE_SIZE) {
+                        comp = (uint8_t*)malloc((size_t)compLen);
+                        if (comp && compress2(comp, &compLen, raw, (uLong)rawLen, Z_BEST_SPEED) == Z_OK) {
+                            GBAPacketSaveState meta;
+                            memset(&meta, 0, sizeof(meta));
+                            meta.slot = 1;
+                            meta.crc32 = gba_link_crc32(comp, (size_t)compLen);
+                            meta.data_size = (uint32_t)compLen;
+                            meta.raw_size = (uint32_t)rawLen;
+                            meta.frame_id = _frameId;
+                            meta.transfer_counter = _transferCounter;
+                            _pendingSnapshotAck = true;
+                            pthread_mutex_lock(&_sendMutex);
+                            int sr = gba_link_send_state_blob(_socketFd, PKT_SAVE_STATE, 0,
+                                                             &meta, sizeof(meta), comp, (size_t)compLen);
+                            pthread_mutex_unlock(&_sendMutex);
+                            if (sr == 0) {
+                                ok = true;
+                            } else {
+                                _pendingSnapshotAck = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    free(raw);
+    free(comp);
+    mem->close(mem);
+    return ok;
 }
 
 - (void)saveRewindBufferToDisk {
@@ -694,13 +796,19 @@ static void* s_beacon_worker(void* arg) {
     _frameId = 0;
     _remoteFrameId = 0;
     _peerReady = false;
+    _localInSio = false;
     _peerInSio = false;
     _sioWaitingTransferId = 0;
+    _sioPendingSiocnt = 0;
     _sioReplyReady = false;
     _sioStartWord = 0xFFFF;
     _sioWaitDeadlineNs = 0;
     _sioActive = false;
     _lastHeartbeatNs = 0;
+    _stateAckReceived = false;
+    _stateAckOk = false;
+    _pendingSnapshotAck = false;
+    _pauseAckReceived = false;
     _isConnected = YES;
     _linkMode = GBALinkModeConnected;
     _isHost = NO;
@@ -732,6 +840,7 @@ static void* s_beacon_worker(void* arg) {
 
 - (void)disconnect {
     [self stopBeacon];
+    pthread_mutex_lock(&_coreMutex);
     if (_listenFd >= 0) {
         close(_listenFd);
         _listenFd = -1;
@@ -748,6 +857,7 @@ static void* s_beacon_worker(void* arg) {
     _frameId = 0;
     _remoteFrameId = 0;
     _peerReady = false;
+    _localInSio = false;
     _peerInSio = false;
     _sioWaitingTransferId = 0;
     _sioReplyReady = false;
@@ -755,23 +865,17 @@ static void* s_beacon_worker(void* arg) {
     _sioWaitDeadlineNs = 0;
     _sioActive = false;
     _isPaused = NO;
-    if (_gba && mTimingIsScheduled(&_gba->timing, &_sioEvent)) {
-        mTimingDeschedule(&_gba->timing, &_sioEvent);
-    }
+    _stateAckReceived = false;
+    _stateAckOk = false;
+    _pendingSnapshotAck = false;
+    _pauseAckReceived = false;
+    gba_turbo_init(&_turbo, 0, _turbo.multiplier);
+    gba_turbo_set_callback(&_turbo, s_turbo_callback, (__bridge void*)self);
+    [self resetSIOAfterUnlink];
     _isConnected = NO;
     _linkMode = GBALinkModeSinglePlayer;
     _isHost = NO;
-    gba_turbo_init(&_turbo, 0, _turbo.multiplier);
-    gba_turbo_set_callback(&_turbo, s_turbo_callback, (__bridge void*)self);
-
-    if (_gba) {
-        _gba->sio.siocnt &= ~0x0034;
-        _gba->memory.io[REG_SIOCNT >> 1] = _gba->sio.siocnt;
-        _gba->memory.io[REG_SIOMULTI0 >> 1] = 0xFFFF;
-        _gba->memory.io[REG_SIOMULTI1 >> 1] = 0xFFFF;
-        _gba->memory.io[REG_SIOMULTI2 >> 1] = 0xFFFF;
-        _gba->memory.io[REG_SIOMULTI3 >> 1] = 0xFFFF;
-    }
+    pthread_mutex_unlock(&_coreMutex);
 
     dispatch_async(dispatch_get_main_queue(), ^{
         [self.delegate emulatorDidDisconnect];
@@ -797,6 +901,7 @@ static void* s_beacon_worker(void* arg) {
 - (bool)waitForStateAckMs:(int)timeoutMs {
     if (_socketFd < 0 || _playerId != 0) return true;
     _stateAckReceived = false;
+    _stateAckOk = false;
     for (int i = 0; i < timeoutMs && !_stateAckReceived && _socketFd >= 0; i++) {
         [self processNetworkPackets];
         if (_stateAckReceived || _socketFd < 0) break;
@@ -818,7 +923,10 @@ static void* s_beacon_worker(void* arg) {
     BOOL wasPaused = _isPaused;
     _isPaused = YES;
     GBAPacketPauseSync pausePkt = { .is_paused = 1, .frame_id = _frameId };
-    [self sendPacketType:PKT_PAUSE_SYNC payload:&pausePkt length:sizeof(pausePkt)];
+    if ([self sendPacketType:PKT_PAUSE_SYNC payload:&pausePkt length:sizeof(pausePkt)] < 0) {
+        [self disconnect];
+        return NO;
+    }
     [self waitForPauseAckMs:120];
 
     BOOL ok = YES;
@@ -833,6 +941,7 @@ static void* s_beacon_worker(void* arg) {
         ok = mCoreSaveState(_core, saveTarget, 0) ? YES : NO;
     }
 
+    bool transportOk = true;
     if (ok && _socketFd >= 0) {
         GBALinkPacketType ptype = isLoad ? PKT_LOAD_STATE : PKT_SAVE_STATE;
         GBAPacketSaveState pkt;
@@ -840,8 +949,19 @@ static void* s_beacon_worker(void* arg) {
         pkt.slot = (uint32_t)saveTarget;
         pkt.frame_id = _frameId;
         pkt.transfer_counter = _transferCounter;
-        [self sendPacketType:ptype payload:&pkt length:sizeof(pkt)];
-        [self waitForStateAckMs:500];
+        _expectedStateAckFrame = _frameId;
+        _expectedStateAckKind = isLoad ? 1 : 0;
+        _stateAckOk = false;
+        if ([self sendPacketType:ptype payload:&pkt length:sizeof(pkt)] < 0) {
+            transportOk = false;
+        } else {
+            bool acked = [self waitForStateAckMs:500];
+            if (!acked || !_stateAckOk) transportOk = false;
+        }
+    }
+    if (!transportOk) {
+        [self disconnect];
+        return NO;
     }
 
     if (isLoad && ok) {
@@ -851,7 +971,9 @@ static void* s_beacon_worker(void* arg) {
     _isPaused = wasPaused;
     if (!wasPaused && _socketFd >= 0) {
         GBAPacketPauseSync resumePkt = { .is_paused = 0, .frame_id = _frameId };
-        [self sendPacketType:PKT_PAUSE_SYNC payload:&resumePkt length:sizeof(resumePkt)];
+        if ([self sendPacketType:PKT_PAUSE_SYNC payload:&resumePkt length:sizeof(resumePkt)] >= 0) {
+            [self waitForPauseAckMs:120];
+        }
     }
     return ok;
 }
@@ -1267,7 +1389,7 @@ static void* s_emu_thread_main(void* arg) {
 
     if (hdr->type == PKT_TURBO_STATE) {
         GBAPacketTurbo pkt;
-        if (gba_link_recv_payload(_socketFd, hdr, &pkt, sizeof(pkt)) > 0) {
+        if ([self recvExpected:hdr out:&pkt size:sizeof(pkt)]) {
             if (gba_turbo_is_valid_multiplier(pkt.multiplier)) {
                 gba_turbo_set_multiplier(&_turbo, pkt.multiplier);
             }
@@ -1276,7 +1398,7 @@ static void* s_emu_thread_main(void* arg) {
         return true;
     } else if (hdr->type == PKT_HANDSHAKE) {
         GBAPacketHandshake hs;
-        if (gba_link_recv_payload(_socketFd, hdr, &hs, sizeof(hs)) > 0 && _playerId == 0) {
+        if ([self recvExpected:hdr out:&hs size:sizeof(hs)] && _playerId == 0) {
             _peerReady = true;
             GBAPacketWelcome w;
             memset(&w, 0, sizeof(w));
@@ -1289,11 +1411,15 @@ static void* s_emu_thread_main(void* arg) {
             w.host_frame = _frameId;
             strncpy(w.host_name, [_gameTitle UTF8String], sizeof(w.host_name) - 1);
             [self sendPacketType:PKT_WELCOME payload:&w length:sizeof(w)];
+            if (_socketFd >= 0 && ![self sendHostStateSnapshot]) {
+                [self disconnect];
+                return false;
+            }
         }
         return true;
     } else if (hdr->type == PKT_WELCOME) {
         GBAPacketWelcome w;
-        if (gba_link_recv_payload(_socketFd, hdr, &w, sizeof(w)) > 0 && _playerId != 0) {
+        if ([self recvExpected:hdr out:&w size:sizeof(w)] && _playerId != 0) {
             if (gba_turbo_is_valid_multiplier(w.turbo_multiplier)) {
                 gba_turbo_set_multiplier(&_turbo, w.turbo_multiplier);
             }
@@ -1309,7 +1435,7 @@ static void* s_emu_thread_main(void* arg) {
         return true;
     } else if (hdr->type == PKT_FRAME_SYNC) {
         GBAPacketFrameSync fs;
-        if (gba_link_recv_payload(_socketFd, hdr, &fs, sizeof(fs)) > 0 && _playerId != 0) {
+        if ([self recvExpected:hdr out:&fs size:sizeof(fs)] && _playerId != 0) {
             _peerReady = true;
             _remoteFrameId = fs.frame_id;
             _peerInSio = (fs.flags & 1) != 0;
@@ -1323,7 +1449,7 @@ static void* s_emu_thread_main(void* arg) {
         return true;
     } else if (hdr->type == PKT_FRAME_ACK) {
         GBAPacketFrameAck ack;
-        if (gba_link_recv_payload(_socketFd, hdr, &ack, sizeof(ack)) > 0 && _playerId == 0) {
+        if ([self recvExpected:hdr out:&ack size:sizeof(ack)] && _playerId == 0) {
             _peerReady = true;
             _remoteFrameId = ack.frame_id;
             _peerInSio = (ack.ready & 2) != 0 || ((ack.siocnt & 0x3000) == 0x2000);
@@ -1331,13 +1457,13 @@ static void* s_emu_thread_main(void* arg) {
         return true;
     } else if (hdr->type == PKT_PING) {
         GBAPacketPingPong ping;
-        if (gba_link_recv_payload(_socketFd, hdr, &ping, sizeof(ping)) > 0) {
+        if ([self recvExpected:hdr out:&ping size:sizeof(ping)]) {
             [self sendPacketType:PKT_PONG payload:&ping length:sizeof(ping)];
         }
         return true;
     } else if (hdr->type == PKT_SIO_MULTI) {
         GBAPacketSIOMulti pkt;
-        if (gba_link_recv_payload(_socketFd, hdr, &pkt, sizeof(pkt)) > 0) {
+        if ([self recvExpected:hdr out:&pkt size:sizeof(pkt)]) {
             if (_playerId == 0) {
                 if (_sioWaitingTransferId != 0 && pkt.transfer_id == _sioWaitingTransferId) {
                     _sioReplyData = pkt.data[1];
@@ -1399,40 +1525,56 @@ static void* s_emu_thread_main(void* arg) {
     } else if (hdr->type == PKT_SAVE_STATE) {
         if (_playerId != 0) {
             GBAPacketSaveState pkt;
-            if (gba_link_recv_payload(_socketFd, hdr, &pkt, sizeof(pkt)) > 0) {
+            if ([self recvExpected:hdr out:&pkt size:sizeof(pkt)]) {
                 BOOL saved = NO;
+                bool transportOk = true;
                 if (pkt.data_size == 0) {
                     if (pkt.slot >= 1 && pkt.slot <= 18) {
-                        uint32_t behind = (uint32_t)(pkt.frame_id - _frameId);
-                        if (!_inRunFrame && _frameId < pkt.frame_id && behind <= 16 && _core) {
-                            while (_frameId < pkt.frame_id) {
-                                _core->runFrame(_core);
-                                _frameId++;
+                        BOOL aligned = (_frameId == pkt.frame_id);
+                        if (!_inRunFrame && _frameId < pkt.frame_id) {
+                            uint32_t behind = (uint32_t)(pkt.frame_id - _frameId);
+                            if (behind <= 16 && _core) {
+                                while (_frameId < pkt.frame_id) {
+                                    _core->runFrame(_core);
+                                    _frameId++;
+                                }
+                                aligned = YES;
                             }
                         }
                         saved = mCoreSaveState(_core, (int)pkt.slot, 0) ? YES : NO;
                         if (saved) {
-                            _frameId = pkt.frame_id;
-                            _remoteFrameId = pkt.frame_id;
+                            _transferCounter = pkt.transfer_counter;
+                            if (aligned) {
+                                _frameId = pkt.frame_id;
+                                _remoteFrameId = pkt.frame_id;
+                            }
                         }
                     }
                 } else {
-                    if (!gba_link_state_meta_valid(pkt.slot, pkt.crc32, pkt.data_size, pkt.raw_size, 0)) return true;
+                    if (!gba_link_state_meta_valid(pkt.slot, pkt.crc32, pkt.data_size, pkt.raw_size, 0)) {
+                        [self sendStateAckWithFrame:pkt.frame_id kind:0 ok:NO];
+                        [self disconnect];
+                        return false;
+                    }
                     uint8_t* comp = (uint8_t*)malloc(pkt.data_size);
-                    if (comp && gba_link_recv_state_blob(_socketFd, PKT_SAVE_STATE, comp, pkt.data_size, pkt.data_size) > 0
-                        && gba_link_crc32(comp, pkt.data_size) == pkt.crc32) {
-                        uLongf destLen = (uLongf)pkt.raw_size;
-                        uint8_t* raw = (uint8_t*)malloc(destLen);
-                        if (raw && uncompress(raw, &destLen, comp, (uLong)pkt.data_size) == Z_OK) {
-                            struct VFile* vf = VFileMemChunk(raw, (size_t)destLen);
-                            if (vf) {
-                                saved = mCoreLoadStateNamed(_core, vf, 0) ? YES : NO;
-                                vf->close(vf);
+                    int blobR = -1;
+                    if (comp) {
+                        blobR = gba_link_recv_state_blob(_socketFd, PKT_SAVE_STATE, comp, pkt.data_size, pkt.data_size);
+                        if (blobR > 0 && gba_link_crc32(comp, pkt.data_size) == pkt.crc32) {
+                            uLongf destLen = (uLongf)pkt.raw_size;
+                            uint8_t* raw = (uint8_t*)malloc(destLen);
+                            if (raw && uncompress(raw, &destLen, comp, (uLong)pkt.data_size) == Z_OK) {
+                                struct VFile* vf = VFileMemChunk(raw, (size_t)destLen);
+                                if (vf) {
+                                    saved = mCoreLoadStateNamed(_core, vf, 0) ? YES : NO;
+                                    vf->close(vf);
+                                }
                             }
+                            free(raw);
                         }
-                        free(raw);
                     }
                     free(comp);
+                    if (blobR <= 0) transportOk = false;
                     if (saved) {
                         _frameId = pkt.frame_id;
                         _remoteFrameId = pkt.frame_id;
@@ -1441,89 +1583,143 @@ static void* s_emu_thread_main(void* arg) {
                         _ringRead = _ringWrite;
                     }
                 }
-                GBAPacketStateAck ack = { .frame_id = pkt.frame_id, .kind = 0, .ok = saved ? 1 : 0, .pad = 0 };
-                [self sendPacketType:PKT_STATE_ACK payload:&ack length:sizeof(ack)];
+                [self sendStateAckWithFrame:pkt.frame_id kind:0 ok:saved];
+                if (!transportOk) {
+                    [self disconnect];
+                    return false;
+                }
+            }
+        } else {
+            char sink[64];
+            int r = gba_link_recv_payload(_socketFd, hdr, sink, sizeof(sink));
+            if (r == -1 || (r == 0 && hdr->length > 0)) {
+                [self disconnect];
+                return false;
             }
         }
         return true;
     } else if (hdr->type == PKT_LOAD_STATE) {
         if (_playerId != 0) {
             GBAPacketLoadState pkt;
-            if (gba_link_recv_payload(_socketFd, hdr, &pkt, sizeof(pkt)) > 0) {
+            if ([self recvExpected:hdr out:&pkt size:sizeof(pkt)]) {
                 BOOL loaded = NO;
+                bool transportOk = true;
+                bool isBlob = (pkt.data_size != 0);
                 if (pkt.data_size == 0) {
                     if (pkt.slot >= 1 && pkt.slot <= 18) {
                         loaded = mCoreLoadState(_core, (int)pkt.slot, 0) ? YES : NO;
                     }
                 } else {
-                    if (!gba_link_state_meta_valid(pkt.slot, pkt.crc32, pkt.data_size, pkt.raw_size, 0)) return true;
+                    if (!gba_link_state_meta_valid(pkt.slot, pkt.crc32, pkt.data_size, pkt.raw_size, 0)) {
+                        [self sendStateAckWithFrame:pkt.frame_id kind:1 ok:NO];
+                        [self disconnect];
+                        return false;
+                    }
                     uint8_t* comp = (uint8_t*)malloc(pkt.data_size);
-                    if (comp && gba_link_recv_state_blob(_socketFd, PKT_LOAD_STATE, comp, pkt.data_size, pkt.data_size) > 0
-                        && gba_link_crc32(comp, pkt.data_size) == pkt.crc32) {
-                        uLongf destLen = (uLongf)pkt.raw_size;
-                        uint8_t* raw = (uint8_t*)malloc(destLen);
-                        if (raw && uncompress(raw, &destLen, comp, (uLong)pkt.data_size) == Z_OK) {
-                            struct VFile* vf = VFileMemChunk(raw, (size_t)destLen);
-                            if (vf) {
-                                loaded = mCoreLoadStateNamed(_core, vf, 0) ? YES : NO;
-                                vf->close(vf);
+                    int blobR = -1;
+                    if (comp) {
+                        blobR = gba_link_recv_state_blob(_socketFd, PKT_LOAD_STATE, comp, pkt.data_size, pkt.data_size);
+                        if (blobR > 0 && gba_link_crc32(comp, pkt.data_size) == pkt.crc32) {
+                            uLongf destLen = (uLongf)pkt.raw_size;
+                            uint8_t* raw = (uint8_t*)malloc(destLen);
+                            if (raw && uncompress(raw, &destLen, comp, (uLong)pkt.data_size) == Z_OK) {
+                                struct VFile* vf = VFileMemChunk(raw, (size_t)destLen);
+                                if (vf) {
+                                    loaded = mCoreLoadStateNamed(_core, vf, 0) ? YES : NO;
+                                    vf->close(vf);
+                                }
                             }
+                            free(raw);
                         }
-                        free(raw);
                     }
                     free(comp);
+                    if (blobR <= 0) transportOk = false;
                 }
                 if (loaded) {
-                    _frameId = pkt.frame_id;
+                    BOOL aligned = (_frameId == pkt.frame_id);
+                    if (!isBlob) {
+                        if (!_inRunFrame && _frameId < pkt.frame_id && _core) {
+                            uint32_t behind = (uint32_t)(pkt.frame_id - _frameId);
+                            if (behind <= 16) {
+                                while (_frameId < pkt.frame_id) {
+                                    _core->runFrame(_core);
+                                    _frameId++;
+                                }
+                                aligned = YES;
+                            }
+                        }
+                    } else {
+                        aligned = YES;
+                    }
+                    if (aligned) _frameId = pkt.frame_id;
                     _remoteFrameId = pkt.frame_id;
                     _transferCounter = pkt.transfer_counter;
                     [self syncSIORegistersClearBusy:YES];
                     _ringRead = _ringWrite;
-                    if (!_inRunFrame) _core->runFrame(_core);
+                    if (!_inRunFrame && _core) _core->runFrame(_core);
                 }
-                GBAPacketStateAck ack = { .frame_id = pkt.frame_id, .kind = 1, .ok = loaded ? 1 : 0, .pad = 0 };
-                [self sendPacketType:PKT_STATE_ACK payload:&ack length:sizeof(ack)];
+                [self sendStateAckWithFrame:pkt.frame_id kind:1 ok:loaded];
+                if (!transportOk) {
+                    [self disconnect];
+                    return false;
+                }
+            }
+        } else {
+            char sink[64];
+            int r = gba_link_recv_payload(_socketFd, hdr, sink, sizeof(sink));
+            if (r == -1 || (r == 0 && hdr->length > 0)) {
+                [self disconnect];
+                return false;
             }
         }
         return true;
     } else if (hdr->type == PKT_STATE_ACK) {
         GBAPacketStateAck ack;
-        if (gba_link_recv_payload(_socketFd, hdr, &ack, sizeof(ack)) > 0 && _playerId == 0) {
-            _stateAckReceived = true;
-            _stateAckFrame = ack.frame_id;
-            _remoteFrameId = ack.frame_id;
+        if ([self recvExpected:hdr out:&ack size:sizeof(ack)] && _playerId == 0) {
+            if (_pendingSnapshotAck) {
+                /* Ack for the join-time full snapshot; not a state-sync barrier. */
+                _pendingSnapshotAck = false;
+            } else if (ack.frame_id == _expectedStateAckFrame && ack.kind == _expectedStateAckKind) {
+                _stateAckReceived = true;
+                _stateAckOk = (ack.ok != 0);
+                _stateAckKind = ack.kind;
+                _stateAckFrame = ack.frame_id;
+                _remoteFrameId = ack.frame_id;
+            }
         }
         return true;
     } else if (hdr->type == PKT_PAUSE_SYNC) {
-        if (_playerId != 0) {
-            GBAPacketPauseSync pkt;
-            if (gba_link_recv_payload(_socketFd, hdr, &pkt, sizeof(pkt)) > 0) {
-                if (pkt.is_paused && !_inRunFrame && _frameId < pkt.frame_id && _core) {
-                    uint32_t behind = (uint32_t)(pkt.frame_id - _frameId);
-                    if (behind <= 16) {
-                        while (_frameId < pkt.frame_id) {
-                            _core->runFrame(_core);
-                            _frameId++;
-                        }
+        GBAPacketPauseSync pkt;
+        if ([self recvExpected:hdr out:&pkt size:sizeof(pkt)] && _playerId != 0) {
+            if (pkt.is_paused && !_inRunFrame && _frameId < pkt.frame_id && _core) {
+                uint32_t behind = (uint32_t)(pkt.frame_id - _frameId);
+                if (behind <= 16) {
+                    while (_frameId < pkt.frame_id) {
+                        _core->runFrame(_core);
+                        _frameId++;
                     }
                 }
-                _isPaused = pkt.is_paused ? YES : NO;
-                _remoteFrameId = pkt.frame_id;
-                GBAPacketPauseAck pack = { .frame_id = _frameId, .is_paused = pkt.is_paused };
-                [self sendPacketType:PKT_PAUSE_ACK payload:&pack length:sizeof(pack)];
             }
+            _isPaused = pkt.is_paused ? YES : NO;
+            _remoteFrameId = pkt.frame_id;
+            GBAPacketPauseAck pack = { .frame_id = _frameId, .is_paused = pkt.is_paused };
+            [self sendPacketType:PKT_PAUSE_ACK payload:&pack length:sizeof(pack)];
         }
         return true;
     } else if (hdr->type == PKT_PAUSE_ACK) {
         GBAPacketPauseAck pack;
-        if (gba_link_recv_payload(_socketFd, hdr, &pack, sizeof(pack)) > 0 && _playerId == 0) {
+        if ([self recvExpected:hdr out:&pack size:sizeof(pack)] && _playerId == 0) {
             _pauseAckReceived = true;
             _remoteFrameId = pack.frame_id;
         }
         return true;
     } else {
         char sink[256];
-        gba_link_recv_payload(_socketFd, hdr, sink, sizeof(sink));
+        int r = gba_link_recv_payload(_socketFd, hdr, sink, sizeof(sink));
+        if (r == -1 || (r == 0 && hdr->length > 0)) {
+            [self disconnect];
+            return false;
+        }
         return true;
     }
 }
@@ -1711,15 +1907,22 @@ static void* s_emu_thread_main(void* arg) {
             _frameId = 0;
             _remoteFrameId = 0;
             _peerReady = false;
+            _localInSio = false;
             _peerInSio = false;
             _sioWaitingTransferId = 0;
+            _sioPendingSiocnt = 0;
             _sioReplyReady = false;
             _sioStartWord = 0xFFFF;
             _sioWaitDeadlineNs = 0;
             _sioActive = false;
             _lastHeartbeatNs = 0;
+            _stateAckReceived = false;
+            _stateAckOk = false;
+            _pendingSnapshotAck = false;
+            _pauseAckReceived = false;
             _isConnected = YES;
             _linkMode = GBALinkModeConnected;
+            _isHost = YES;
 
             [self syncSIORegistersClearBusy:YES];
 
