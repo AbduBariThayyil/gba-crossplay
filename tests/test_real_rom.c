@@ -216,17 +216,20 @@ int main(void) {
           (unsigned long long)host_hash, (unsigned long long)guest_hash);
 
     /* Lockstep advance on the real ROM (single-threaded alternating steps). */
-    for (int i = 0; i < 90; i++) {
+    for (int i = 0; i < 180; i++) {
         gba_emulator_step_frame(host);
         gba_emulator_step_frame(guest);
     }
     CHECK(gba_emulator_get_socket(host) >= 0 && gba_emulator_get_socket(guest) >= 0,
-          "Host/Guest stay connected after 90 lockstep frames");
+          "Host/Guest stay connected after 180 lockstep frames");
     host_hash = state_hash(host);
     guest_hash = state_hash(guest);
     CHECK(host_hash == guest_hash,
-          "Lockstep states match after 90 frames (host=0x%016llx guest=0x%016llx)",
+          "Lockstep states match after 180 frames (host=0x%016llx guest=0x%016llx)",
           (unsigned long long)host_hash, (unsigned long long)guest_hash);
+    CHECK(memcmp(gba_emulator_get_pixels(host), gba_emulator_get_pixels(guest),
+                 GBA_VIDEO_WIDTH * GBA_VIDEO_HEIGHT * sizeof(uint32_t)) == 0,
+          "Host/Guest rendered frames match after lockstep");
 
     /* Host save/load state + multiplayer save/load sync with live Guest. */
     struct GuestPumpCtx pump = { .emu = guest, .stop = false };
