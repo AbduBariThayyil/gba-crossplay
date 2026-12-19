@@ -6,8 +6,8 @@
  *
  * Coverage:
  *  - real GBA ROM boots and renders a frame
- *  - mid-game Guest join receives the Host's full compressed snapshot
- *  - Host/Guest advance in lockstep on the real ROM without disconnecting
+ *  - mid-game Guest join keeps the Guest's own state (no Host snapshot bleed)
+ *  - fresh Host/Guest advance in lockstep with state/frame parity
  *  - Host save/load state + multiplayer save/load sync with a live Guest
  */
 #include "../linux/include/emulator.h"
@@ -191,41 +191,60 @@ int main(void) {
     printf("[INFO] Host frame 300: PC=0x%08x state_hash=0x%016llx\n",
            hg->cpu->gprs[15], (unsigned long long)state_hash(host));
 
-    /* Mid-game Guest join: Guest boots fresh, sends HANDSHAKE, Host replies
-     * WELCOME + full compressed snapshot, Guest loads it and ACKs. */
+    /* Mid-game Guest join: Host sends only WELCOME, never a state snapshot.
+     * Each side must keep its OWN game/save state instead of overwriting the
+     * Guest with the Host's mid-game state/savedata. */
+    int join_sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, join_sv) == 0);
+    GBAEmulator* join_guest = gba_emulator_create(rom_path, 1, -1);
+    CHECK(join_guest != NULL, "joining Guest emulator creates real ROM");
+    if (!join_guest) return 1;
+    uint64_t host_before_join = state_hash(host);
+    uint64_t guest_before_join = state_hash(join_guest);
+    gba_emulator_set_network(host, join_sv[0], 0);
+    gba_emulator_set_network(join_guest, join_sv[1], 1);
+    gba_emulator_process_network(host);        /* HANDSHAKE -> WELCOME */
+    gba_emulator_process_network(join_guest);  /* WELCOME */
+    gba_emulator_process_network(host);        /* FRAME_ACK */
+    CHECK(gba_emulator_get_socket(host) >= 0 && gba_emulator_get_socket(join_guest) >= 0,
+          "Host/Guest stay connected after join");
+    CHECK(state_hash(host) == host_before_join,
+          "Host state unchanged by Guest join");
+    CHECK(state_hash(join_guest) == guest_before_join,
+          "Guest keeps its own state on join (no Host snapshot bleed)");
+    gba_emulator_destroy(join_guest);
+    gba_emulator_destroy(host);
+    host = NULL;
+
+    /* Fresh Host + Guest booted together with the link active: lockstep must
+     * keep their real-ROM states and rendered frames identical. */
     int sv[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    host = gba_emulator_create(rom_path, 0, -1);
+    CHECK(host != NULL, "fresh Host emulator creates real ROM");
+    if (!host) return 1;
     GBAEmulator* guest = gba_emulator_create(rom_path, 1, -1);
     CHECK(guest != NULL, "Guest emulator creates real ROM");
     if (!guest) return 1;
-    uint64_t guest_before = state_hash(guest);
-
     gba_emulator_set_network(host, sv[0], 0);
     gba_emulator_set_network(guest, sv[1], 1);
-    gba_emulator_process_network(host);   /* consumes HANDSHAKE, sends WELCOME+snapshot */
-    gba_emulator_process_network(guest);  /* loads snapshot, sends STATE_ACK */
-    gba_emulator_process_network(host);   /* consumes snapshot ACK */
-
+    gba_emulator_process_network(host);   /* HANDSHAKE -> WELCOME */
+    gba_emulator_process_network(guest);  /* WELCOME */
+    gba_emulator_process_network(host);   /* FRAME_ACK */
     CHECK(gba_emulator_get_socket(host) >= 0 && gba_emulator_get_socket(guest) >= 0,
-          "Host/Guest stay connected after join snapshot");
-    CHECK(state_hash(guest) != guest_before, "Guest state changed after loading Host snapshot");
-    uint64_t host_hash = state_hash(host);
-    uint64_t guest_hash = state_hash(guest);
-    CHECK(host_hash == guest_hash,
-          "Guest snapshot matches Host state (host=0x%016llx guest=0x%016llx)",
-          (unsigned long long)host_hash, (unsigned long long)guest_hash);
+          "Host/Guest stay connected after fresh join");
 
     /* Lockstep advance on the real ROM (single-threaded alternating steps). */
-    for (int i = 0; i < 180; i++) {
+    for (int i = 0; i < 300; i++) {
         gba_emulator_step_frame(host);
         gba_emulator_step_frame(guest);
     }
     CHECK(gba_emulator_get_socket(host) >= 0 && gba_emulator_get_socket(guest) >= 0,
-          "Host/Guest stay connected after 180 lockstep frames");
-    host_hash = state_hash(host);
-    guest_hash = state_hash(guest);
+          "Host/Guest stay connected after 300 lockstep frames");
+    uint64_t host_hash = state_hash(host);
+    uint64_t guest_hash = state_hash(guest);
     CHECK(host_hash == guest_hash,
-          "Lockstep states match after 180 frames (host=0x%016llx guest=0x%016llx)",
+          "Lockstep states match after 300 frames (host=0x%016llx guest=0x%016llx)",
           (unsigned long long)host_hash, (unsigned long long)guest_hash);
     CHECK(memcmp(gba_emulator_get_pixels(host), gba_emulator_get_pixels(guest),
                  GBA_VIDEO_WIDTH * GBA_VIDEO_HEIGHT * sizeof(uint32_t)) == 0,

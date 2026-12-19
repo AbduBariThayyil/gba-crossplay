@@ -188,6 +188,34 @@ int gba_link_send_state_blob(int socket_fd, GBALinkPacketType type, uint8_t play
     return 0;
 }
 
+int gba_link_discard_state_blob(int socket_fd, GBALinkPacketType type, uint32_t blob_len) {
+    if (socket_fd < 0 || blob_len == 0 || blob_len > GBA_LINK_MAX_STATE_SIZE) return -1;
+    size_t got = 0;
+    uint8_t scratch[512];
+    while (got < blob_len) {
+        GBALinkHeader hdr;
+        int r = gba_link_recv_header(socket_fd, &hdr);
+        if (r <= 0) return -1;
+        if (hdr.type != (uint8_t)type) {
+            if (drain_payload(socket_fd, hdr.length) < 0) return -1;
+            return -2;
+        }
+        if (hdr.length == 0 || (size_t)hdr.length > blob_len - got) {
+            if (drain_payload(socket_fd, hdr.length) < 0) return -1;
+            return -3;
+        }
+        int pr = gba_link_recv_payload(socket_fd, &hdr, scratch, sizeof(scratch));
+        if (pr == -3) {
+            /* Payload exceeded scratch but recv_payload drained it whole. */
+            got += (size_t)hdr.length;
+            continue;
+        }
+        if (pr <= 0) return -1;
+        got += (size_t)pr;
+    }
+    return (int)got;
+}
+
 int gba_link_recv_state_blob(int socket_fd, GBALinkPacketType type, uint8_t* buffer, size_t buffer_len, uint32_t blob_len) {
     if (socket_fd < 0 || !buffer || blob_len == 0 || blob_len > buffer_len) return -1;
     size_t got = 0;

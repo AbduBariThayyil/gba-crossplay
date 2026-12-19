@@ -222,17 +222,21 @@ int main() {
     struct GBA* guest_gba = (struct GBA*)gba_emulator_get_gba(emu_mp_client);
     assert(host_gba != NULL && guest_gba != NULL);
 
-    /* Zero-freeze when Host transfers while Guest is NOT in SIO_MULTI: the
-     * Host must complete locally without waiting for a peer that never
-     * answers (peer_in_sio gating - regression: the SIO driver load used to
-     * flag local_in_sio at registration time, making both peers advertise
-     * SIO-readiness from connect onward). */
+    /* Host transfer while Guest is NOT in SIO_MULTI: the Host waits for the
+     * connected Guest to answer (the Guest replies 0xFFFF outside SIO_MULTI)
+     * instead of completing early on a lagging peer_in_sio guess or hanging
+     * forever. */
     GBASIOWriteRCNT(&host_gba->sio, 0x0000);
     GBASIOWriteSIOCNT(&host_gba->sio, 0x2002);
     host_gba->memory.io[REG_SIOMLT_SEND >> 1] = 0x1111;
     GBASIOWriteSIOCNT(&host_gba->sio, 0x6082);
     gba_emulator_step_frame(emu);
-    assert((host_gba->sio.siocnt & 0x0080) == 0 && "Host BUSY must clear without a peer in SIO_MULTI (no wait)");
+    assert((host_gba->sio.siocnt & 0x0080) != 0 && "Host BUSY must wait for the Guest reply instead of completing immediately");
+    for (int f = 0; f < 16 && (host_gba->sio.siocnt & 0x0080) != 0; f++) {
+        gba_emulator_step_frame(emu_mp_client);
+        gba_emulator_step_frame(emu);
+    }
+    assert((host_gba->sio.siocnt & 0x0080) == 0 && "Host BUSY must clear once idle Guest replies 0xFFFF");
     assert(host_gba->memory.io[REG_SIOMULTI0 >> 1] == 0x1111);
     assert(host_gba->memory.io[REG_SIOMULTI1 >> 1] == 0xFFFF);
     assert((host_gba->sio.siocnt & 0x0040) == 0 && "Connected peer idle must NOT raise GBA Error bit 0x40");
@@ -348,6 +352,52 @@ int main() {
     assert(host_gba->memory.io[REG_SIOMULTI0 >> 1] == 0x1111 && "SIOMULTI0 must carry the word latched at transfer start, not a later write");
     assert(host_gba->memory.io[REG_SIOMULTI1 >> 1] == 0x8888 && "SIOMULTI1 must carry the Guest reply word");
 
+    /* Regression: a Guest (slave) that starts its own transfer must also latch
+     * SIOMLT_SEND at transfer start; later writes while BUSY must not leak. */
+    printf("[TEST] Testing Guest send-word latch at transfer start...\n");
+    GBASIOWriteRegister(&guest_gba->sio, REG_SIOMLT_SEND, 0x3333);
+    GBASIOWriteSIOCNT(&guest_gba->sio, 0x6082);
+    assert((guest_gba->sio.siocnt & 0x0080) != 0 && "Guest BUSY must be set by its start write");
+    GBASIOWriteRegister(&guest_gba->sio, REG_SIOMLT_SEND, 0x4444);
+    GBASIOWriteRegister(&host_gba->sio, REG_SIOMLT_SEND, 0x5555);
+    GBASIOWriteSIOCNT(&host_gba->sio, 0x6082);
+    for (int f = 0; f < 12; f++) {
+        gba_emulator_step_frame(emu);
+        gba_emulator_step_frame(emu_mp_client);
+        if ((host_gba->sio.siocnt & 0x0080) == 0 && (guest_gba->sio.siocnt & 0x0080) == 0) break;
+    }
+    assert((host_gba->sio.siocnt & 0x0080) == 0 && "Host BUSY must clear on Guest-latched transfer");
+    assert((guest_gba->sio.siocnt & 0x0080) == 0 && "Guest BUSY must clear on Guest-latched transfer");
+    assert(host_gba->memory.io[REG_SIOMULTI0 >> 1] == 0x5555);
+    assert(host_gba->memory.io[REG_SIOMULTI1 >> 1] == 0x3333 && "Host SIOMULTI1 must carry the Guest word latched at start");
+    assert(guest_gba->memory.io[REG_SIOMULTI0 >> 1] == 0x5555);
+    assert(guest_gba->memory.io[REG_SIOMULTI1 >> 1] == 0x3333 && "Guest SIOMULTI1 must carry its own latched word");
+
+    /* Regression (Emerald link slave): real slave games never write the start
+     * bit; the master's transfer must still complete on the slave and raise
+     * the SIO IRQ so SerialCB/DoHandshake runs. */
+    printf("[TEST] Testing slave completes and IRQs without setting BUSY/START...\n");
+    GBASIOWriteRCNT(&guest_gba->sio, 0x0000);
+    GBASIOWriteSIOCNT(&guest_gba->sio, 0x6002); /* multi mode + IRQ enable, no start */
+    GBASIOWriteRegister(&guest_gba->sio, REG_SIOMLT_SEND, 0xBEEF);
+    guest_gba->memory.io[REG_IF >> 1] &= (uint16_t)~(1u << GBA_IRQ_SIO);
+    assert((guest_gba->sio.siocnt & 0x0080) == 0 && "Slave must not be BUSY before master transfer");
+    GBASIOWriteRegister(&host_gba->sio, REG_SIOMLT_SEND, 0xD00D);
+    GBASIOWriteSIOCNT(&host_gba->sio, 0x6082);
+    for (int f = 0; f < 12; f++) {
+        gba_emulator_step_frame(emu);
+        gba_emulator_step_frame(emu_mp_client);
+        if ((host_gba->sio.siocnt & 0x0080) == 0) break;
+    }
+    assert((host_gba->sio.siocnt & 0x0080) == 0 && "Host BUSY must clear after slave reply");
+    assert(guest_gba->memory.io[REG_SIOMULTI0 >> 1] == 0xD00D && "Slave SIOMULTI0 must receive master word");
+    assert(guest_gba->memory.io[REG_SIOMULTI1 >> 1] == 0xBEEF && "Slave SIOMULTI1 must carry its live send word");
+    assert((guest_gba->sio.siocnt & 0x0080) == 0 && "Slave must remain not-BUSY");
+    assert((guest_gba->sio.siocnt & 0x0004) != 0 && (guest_gba->sio.siocnt & 0x0008) != 0 &&
+           ((guest_gba->sio.siocnt >> 4) & 3) == 1 && "Slave SIOCNT must report idle/SD/ID 1 after transfer");
+    assert((guest_gba->memory.io[REG_IF >> 1] & (1u << GBA_IRQ_SIO)) != 0 &&
+           "Master transfer must raise SIO IRQ on slave");
+
     /* Regression (the "Waiting for other players" hang): the Host must put a
      * started transfer on the wire even BEFORE it has learned the Guest is in
      * SIO (peer_in_sio still false). Gating the send on peer_in_sio deadlocked
@@ -396,6 +446,34 @@ int main() {
         gba_emulator_destroy(dk_guest);
         close(dk_sv[0]);
         close(dk_sv[1]);
+    }
+
+    /* Regression: an unresponsive/stalled peer must not leave the Host BUSY
+     * forever; the bounded wait completes with 0xFFFF after its deadline. */
+    printf("[TEST] Testing Host SIO bounded wait timeout with stalled peer...\n");
+    {
+        int tsv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, tsv) == 0);
+        GBAEmulator* th = gba_emulator_create(rom_path, 0, -1);
+        assert(th != NULL);
+        gba_emulator_set_network(th, tsv[0], 0);
+        struct GBA* tg = (struct GBA*)gba_emulator_get_gba(th);
+        assert(tg != NULL);
+        GBASIOWriteRCNT(&tg->sio, 0x0000);
+        GBASIOWriteSIOCNT(&tg->sio, 0x2002);
+        GBASIOWriteRegister(&tg->sio, REG_SIOMLT_SEND, 0x2468);
+        GBASIOWriteSIOCNT(&tg->sio, 0x6082);
+        assert((tg->sio.siocnt & 0x0080) != 0);
+        for (int i = 0; i < 400 && (tg->sio.siocnt & 0x0080) != 0; i++) {
+            gba_emulator_step_frame(th);
+            usleep(1000);
+        }
+        assert((tg->sio.siocnt & 0x0080) == 0 && "Host BUSY must clear after bounded wait deadline with no peer reply");
+        assert(tg->memory.io[REG_SIOMULTI0 >> 1] == 0x2468 && "Host SIOMULTI0 keeps latched host send");
+        assert(tg->memory.io[REG_SIOMULTI1 >> 1] == 0xFFFF && "Timed-out peer slot must be 0xFFFF");
+        assert((tg->sio.siocnt & 0x0040) == 0 && "Connected timeout must not set GBA Error bit");
+        gba_emulator_destroy(th);
+        close(tsv[1]);
     }
 
     /* Verify client cannot use QS/QL or multiplayer save/load (host only) */
@@ -585,7 +663,7 @@ int main() {
         close(asv[1]);
     }
 
-    printf("[TEST] Testing join-time Host snapshot state sync...\n");
+    printf("[TEST] Testing join preserves Host and Guest state (no snapshot bleed)...\n");
     {
         int jsv[2];
         assert(socketpair(AF_UNIX, SOCK_STREAM, 0, jsv) == 0);
@@ -601,16 +679,45 @@ int main() {
         assert(g != NULL);
         struct GBA* gg = (struct GBA*)gba_emulator_get_gba(g);
         assert(gg != NULL && gg->memory.wram[0] != 0xCAFEBABEu);
+        uint32_t guest_w0 = gg->memory.wram[0];
+        gg->memory.wram[1] = 0x12345678u;
         gba_emulator_set_network(g, jsv[1], 1);
 
-        /* Host handshake -> WELCOME + full snapshot; Guest loads it and acks. */
+        /* Host handshake -> WELCOME only: Guest must keep its own state. */
         gba_emulator_process_network(h);
         gba_emulator_process_network(g);
         gba_emulator_process_network(h);
         assert(gba_emulator_get_socket(h) >= 0 && gba_emulator_get_socket(g) >= 0);
-        assert(gg->memory.wram[0] == 0xCAFEBABEu && "Joining Guest must load Host snapshot state");
+        assert(hg->memory.wram[0] == 0xCAFEBABEu && "Host state must stay unchanged on join");
+        assert(gg->memory.wram[0] == guest_w0 && "Joining Guest must keep its own WRAM (no Host snapshot bleed)");
+        assert(gg->memory.wram[0] != 0xCAFEBABEu);
+        assert(gg->memory.wram[1] == 0x12345678u && "Guest state must stay untouched");
 
-        /* Snapshot ack must not break subsequent barrier-synced save/load. */
+        /* A legacy/old Host sending a full state blob must be drained and
+         * refused (ack ok=0) without touching the Guest state or dropping. */
+        GBAPacketSaveState meta;
+        memset(&meta, 0, sizeof meta);
+        meta.slot = 1;
+        meta.crc32 = 0x1234u;
+        meta.data_size = 4;
+        meta.raw_size = 8;
+        meta.frame_id = 999;
+        uint8_t junk_blob[4] = { 1, 2, 3, 4 };
+        assert(gba_link_send_packet(jsv[0], PKT_SAVE_STATE, 0, &meta, sizeof meta) == 0);
+        assert(gba_link_send_packet(jsv[0], PKT_SAVE_STATE, 0, junk_blob, sizeof junk_blob) == 0);
+        gba_emulator_process_network(g);
+        assert(gba_emulator_get_socket(g) >= 0 && "Guest must drain legacy snapshot without dropping link");
+        assert(gg->memory.wram[0] == guest_w0 && gg->memory.wram[1] == 0x12345678u &&
+               "Legacy Host snapshot blob must never overwrite Guest state");
+        GBALinkHeader rh;
+        GBAPacketStateAck sa;
+        assert(wait_readable(jsv[0], 500));
+        assert(gba_link_recv_header(jsv[0], &rh) == (int)sizeof rh && rh.type == PKT_STATE_ACK);
+        assert(gba_link_recv_payload(jsv[0], &rh, &sa, sizeof sa) == (int)sizeof sa);
+        assert(sa.kind == 0 && sa.ok == 0 && sa.frame_id == 999 && "Guest must reject legacy snapshot blob");
+
+        /* Barrier-synced save/load still works with a live Guest (Guest
+         * saves/loads its own local slot, no Host snapshot transfer). */
         struct GuestPumpCtx pump = { .emu = g, .stop = false };
         pthread_t pt;
         assert(pthread_create(&pt, NULL, guest_pump_thread, &pump) == 0);
@@ -619,8 +726,12 @@ int main() {
         atomic_store(&pump.stop, true);
         pthread_join(pt, NULL);
 
+        assert(gg->memory.wram[0] == guest_w0 && gg->memory.wram[1] == 0x12345678u &&
+               "Guest state remains its own after save/load barrier");
         gba_emulator_destroy(h);
         gba_emulator_destroy(g);
+        close(jsv[0]);
+        close(jsv[1]);
     }
 
     printf("[TEST] Testing HUD state init & toast...\n");

@@ -163,6 +163,8 @@ int gba_link_send_state_blob(int socket_fd, GBALinkPacketType type, uint8_t play
                              const void* meta, size_t meta_len, const uint8_t* blob, size_t blob_len);
 /* Receive blob chunks for a validated meta (data_size bytes) into buffer. */
 int gba_link_recv_state_blob(int socket_fd, GBALinkPacketType type, uint8_t* buffer, size_t buffer_len, uint32_t blob_len);
+/* Drain blob chunks for a validated meta without buffering or applying them. */
+int gba_link_discard_state_blob(int socket_fd, GBALinkPacketType type, uint32_t blob_len);
 uint32_t gba_link_crc32(const uint8_t* data, size_t len);
 bool gba_link_state_meta_valid(uint32_t slot, uint32_t crc32, uint32_t data_size, uint32_t raw_size, uint32_t computed_crc32);
 int gba_link_recv_header(int socket_fd, GBALinkHeader* hdr);

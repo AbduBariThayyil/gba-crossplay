@@ -149,7 +149,6 @@ struct IOSAVStream {
     uint32_t _stateAckFrame;
     uint32_t _expectedStateAckFrame;
     uint8_t _expectedStateAckKind;
-    bool _pendingSnapshotAck;
     bool _pauseAckReceived;
 }
 - (void)processNetworkPackets;
@@ -159,7 +158,6 @@ struct IOSAVStream {
 - (void)resetSIOAfterUnlink;
 - (bool)recvExpected:(const GBALinkHeader*)hdr out:(void*)out size:(size_t)outSz;
 - (void)sendStateAckWithFrame:(uint32_t)frameId kind:(uint8_t)kind ok:(BOOL)ok;
-- (bool)sendHostStateSnapshot;
 - (bool)waitForStateAckMs:(int)timeoutMs;
 - (void)finishSIOTransferCyclesLate:(uint32_t)cyclesLate;
 - (void)pushAudioLeft:(int16_t)left right:(int16_t)right;
@@ -504,56 +502,6 @@ static void* s_beacon_worker(void* arg) {
     [self sendPacketType:PKT_STATE_ACK payload:&ack length:sizeof(ack)];
 }
 
-/* Full compressed Host snapshot sent on join so a mid-game Guest starts from
- * the exact current game state instead of a fresh boot. */
-- (bool)sendHostStateSnapshot {
-    if (!_core || _socketFd < 0) return false;
-    struct VFile* mem = VFileMemChunk(NULL, 0);
-    if (!mem) return false;
-    uint8_t* raw = NULL;
-    uint8_t* comp = NULL;
-    bool ok = false;
-    if (mCoreSaveStateNamed(_core, mem, 0)) {
-        size_t rawLen = mem->size(mem);
-        if (rawLen > 0 && rawLen <= GBA_LINK_MAX_STATE_SIZE) {
-            raw = (uint8_t*)malloc(rawLen);
-            if (raw) {
-                mem->seek(mem, 0, SEEK_SET);
-                if (mem->read(mem, raw, rawLen) == (ssize_t)rawLen) {
-                    uLongf compLen = compressBound((uLong)rawLen);
-                    if (compLen <= GBA_LINK_MAX_STATE_SIZE) {
-                        comp = (uint8_t*)malloc((size_t)compLen);
-                        if (comp && compress2(comp, &compLen, raw, (uLong)rawLen, Z_BEST_SPEED) == Z_OK) {
-                            GBAPacketSaveState meta;
-                            memset(&meta, 0, sizeof(meta));
-                            meta.slot = 1;
-                            meta.crc32 = gba_link_crc32(comp, (size_t)compLen);
-                            meta.data_size = (uint32_t)compLen;
-                            meta.raw_size = (uint32_t)rawLen;
-                            meta.frame_id = _frameId;
-                            meta.transfer_counter = _transferCounter;
-                            _pendingSnapshotAck = true;
-                            pthread_mutex_lock(&_sendMutex);
-                            int sr = gba_link_send_state_blob(_socketFd, PKT_SAVE_STATE, 0,
-                                                             &meta, sizeof(meta), comp, (size_t)compLen);
-                            pthread_mutex_unlock(&_sendMutex);
-                            if (sr == 0) {
-                                ok = true;
-                            } else {
-                                _pendingSnapshotAck = false;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    free(raw);
-    free(comp);
-    mem->close(mem);
-    return ok;
-}
-
 - (void)saveRewindBufferToDisk {
     if (!_rwbPath.length) return;
     const char* path = [_rwbPath UTF8String];
@@ -825,7 +773,6 @@ static void* s_beacon_worker(void* arg) {
     _lastHeartbeatNs = 0;
     _stateAckReceived = false;
     _stateAckOk = false;
-    _pendingSnapshotAck = false;
     _pauseAckReceived = false;
     _isConnected = YES;
     _linkMode = GBALinkModeConnected;
@@ -885,7 +832,6 @@ static void* s_beacon_worker(void* arg) {
     _isPaused = NO;
     _stateAckReceived = false;
     _stateAckOk = false;
-    _pendingSnapshotAck = false;
     _pauseAckReceived = false;
     gba_turbo_init(&_turbo, 0, _turbo.multiplier);
     gba_turbo_set_callback(&_turbo, s_turbo_callback, (__bridge void*)self);
@@ -1429,10 +1375,8 @@ static void* s_emu_thread_main(void* arg) {
             w.host_frame = _frameId;
             strncpy(w.host_name, [_gameTitle UTF8String], sizeof(w.host_name) - 1);
             [self sendPacketType:PKT_WELCOME payload:&w length:sizeof(w)];
-            if (_socketFd >= 0 && ![self sendHostStateSnapshot]) {
-                [self disconnect];
-                return false;
-            }
+            /* Join only establishes the link; each side keeps its OWN game
+             * state/save. The Guest must never receive or load a Host snapshot. */
         }
         return true;
     } else if (hdr->type == PKT_WELCOME) {
@@ -1491,39 +1435,44 @@ static void* s_emu_thread_main(void* arg) {
                 }
             } else {
                 bool inMulti = _gba && (_localInSio || ((_gba->sio.siocnt & 0x3000) == 0x2000));
-                uint16_t guestSend = _gba ? _gba->memory.io[REG_SIOMLT_SEND >> 1] : _localSendData;
+                bool wasBusy = _gba && (_gba->sio.siocnt & 0x0080) != 0;
+                uint16_t guestSend = _localSendData;
+                if (_gba && inMulti) {
+                    /* A pending slave transfer sends the word latched when IT
+                     * started; an idle participating unit shifts out its current
+                     * SIOMLT_SEND. */
+                    guestSend = wasBusy ? _sioStartWord : _gba->memory.io[REG_SIOMLT_SEND >> 1];
+                }
                 _transferCounter = pkt.transfer_id;
 
                 if (inMulti && _gba) {
-                    bool wasBusy = (_gba->sio.siocnt & 0x0080) != 0;
                     /* Hardware parity (GBATEK + mGBA lockstep _finishTransfer):
                      * every unit's SIOMULTI0-3 receive the same words after a
-                     * transfer - [master, child1, child2, child3]. */
+                     * transfer - [master, child1, child2, child3]. A slave does
+                     * NOT have to write SIOCNT start itself: real games (Emerald
+                     * LinkVSync) let the master initiate every transfer and rely
+                     * on the completion IRQ to run SerialCB. Always finish the
+                     * transfer and raise the SIO IRQ when enabled, clearing BUSY
+                     * if the unit had started a transfer. */
                     _gba->memory.io[REG_SIOMULTI0 >> 1] = pkt.data[0];
                     _gba->memory.io[REG_SIOMULTI1 >> 1] = guestSend;
                     _gba->memory.io[REG_SIOMULTI2 >> 1] = 0xFFFF;
                     _gba->memory.io[REG_SIOMULTI3 >> 1] = 0xFFFF;
-                    if (wasBusy) {
-                        /* The Guest's own transfer was pending (its game set BUSY
-                         * when it wrote SIOCNT start): finish it now that the Host
-                         * word has arrived. Never complete on a local timer -
-                         * it would fire before the Wi-Fi packet and hand the game
-                         * stale data. */
-                        if (mTimingIsScheduled(&_gba->timing, &_sioEvent)) {
-                            mTimingDeschedule(&_gba->timing, &_sioEvent);
-                        }
-                        /* Clear status, keep READY|SLAVE, restore the unit's ID
-                         * bits (hardware: ID is valid after the first transfer). */
-                        uint16_t cnt = (_sioPendingSiocnt & ~0x00FC) | 0x0008 | 0x0004 |
-                                       ((_playerId & 0x03) << 4);
-                        _gba->sio.rcnt |= 1; /* SD line idle-high after transfer */
-                        _gba->sio.siocnt = cnt;
-                        _gba->memory.io[REG_SIOCNT >> 1] = cnt;
-                        _sioWaitingTransferId = 0;
-                        _sioReplyReady = false;
-                        if (cnt & 0x4000) {
-                            GBARaiseIRQ(_gba, GBA_IRQ_SIO, 0);
-                        }
+                    if (wasBusy && mTimingIsScheduled(&_gba->timing, &_sioEvent)) {
+                        mTimingDeschedule(&_gba->timing, &_sioEvent);
+                    }
+                    uint16_t base = wasBusy ? _sioPendingSiocnt : _gba->sio.siocnt;
+                    /* Clear status, keep READY|SLAVE, restore the unit's ID
+                     * bits (hardware: ID is valid after the first transfer). */
+                    uint16_t cnt = (base & ~0x00FC) | 0x0008 | 0x0004 |
+                                   ((_playerId & 0x03) << 4);
+                    _gba->sio.rcnt |= 1; /* SD line idle-high after transfer */
+                    _gba->sio.siocnt = cnt;
+                    _gba->memory.io[REG_SIOCNT >> 1] = cnt;
+                    _sioWaitingTransferId = 0;
+                    _sioReplyReady = false;
+                    if (cnt & 0x4000) {
+                        GBARaiseIRQ(_gba, GBA_IRQ_SIO, 0);
                     }
                 }
 
@@ -1574,32 +1523,10 @@ static void* s_emu_thread_main(void* arg) {
                         [self disconnect];
                         return false;
                     }
-                    uint8_t* comp = (uint8_t*)malloc(pkt.data_size);
-                    int blobR = -1;
-                    if (comp) {
-                        blobR = gba_link_recv_state_blob(_socketFd, PKT_SAVE_STATE, comp, pkt.data_size, pkt.data_size);
-                        if (blobR > 0 && gba_link_crc32(comp, pkt.data_size) == pkt.crc32) {
-                            uLongf destLen = (uLongf)pkt.raw_size;
-                            uint8_t* raw = (uint8_t*)malloc(destLen);
-                            if (raw && uncompress(raw, &destLen, comp, (uLong)pkt.data_size) == Z_OK) {
-                                struct VFile* vf = VFileMemChunk(raw, (size_t)destLen);
-                                if (vf) {
-                                    saved = mCoreLoadStateNamed(_core, vf, 0) ? YES : NO;
-                                    vf->close(vf);
-                                }
-                            }
-                            free(raw);
-                        }
-                    }
-                    free(comp);
-                    if (blobR <= 0) transportOk = false;
-                    if (saved) {
-                        _frameId = pkt.frame_id;
-                        _remoteFrameId = pkt.frame_id;
-                        _transferCounter = pkt.transfer_counter;
-                        [self syncSIORegistersClearBusy:YES];
-                        _ringRead = _ringWrite;
-                    }
+                    /* Never apply a Host state blob on the Guest: join must
+                     * not overwrite the Guest's own game/save. Drain/refuse. */
+                    int blobR = gba_link_discard_state_blob(_socketFd, PKT_SAVE_STATE, pkt.data_size);
+                    if (blobR != (int)pkt.data_size) transportOk = false;
                 }
                 [self sendStateAckWithFrame:pkt.frame_id kind:0 ok:saved];
                 if (!transportOk) {
@@ -1622,7 +1549,6 @@ static void* s_emu_thread_main(void* arg) {
             if ([self recvExpected:hdr out:&pkt size:sizeof(pkt)]) {
                 BOOL loaded = NO;
                 bool transportOk = true;
-                bool isBlob = (pkt.data_size != 0);
                 if (pkt.data_size == 0) {
                     if (pkt.slot >= 1 && pkt.slot <= 18) {
                         loaded = mCoreLoadState(_core, (int)pkt.slot, 0) ? YES : NO;
@@ -1633,41 +1559,21 @@ static void* s_emu_thread_main(void* arg) {
                         [self disconnect];
                         return false;
                     }
-                    uint8_t* comp = (uint8_t*)malloc(pkt.data_size);
-                    int blobR = -1;
-                    if (comp) {
-                        blobR = gba_link_recv_state_blob(_socketFd, PKT_LOAD_STATE, comp, pkt.data_size, pkt.data_size);
-                        if (blobR > 0 && gba_link_crc32(comp, pkt.data_size) == pkt.crc32) {
-                            uLongf destLen = (uLongf)pkt.raw_size;
-                            uint8_t* raw = (uint8_t*)malloc(destLen);
-                            if (raw && uncompress(raw, &destLen, comp, (uLong)pkt.data_size) == Z_OK) {
-                                struct VFile* vf = VFileMemChunk(raw, (size_t)destLen);
-                                if (vf) {
-                                    loaded = mCoreLoadStateNamed(_core, vf, 0) ? YES : NO;
-                                    vf->close(vf);
-                                }
-                            }
-                            free(raw);
-                        }
-                    }
-                    free(comp);
-                    if (blobR <= 0) transportOk = false;
+                    /* Never apply a Host state blob on the Guest. */
+                    int blobR = gba_link_discard_state_blob(_socketFd, PKT_LOAD_STATE, pkt.data_size);
+                    if (blobR != (int)pkt.data_size) transportOk = false;
                 }
                 if (loaded) {
                     BOOL aligned = (_frameId == pkt.frame_id);
-                    if (!isBlob) {
-                        if (!_inRunFrame && _frameId < pkt.frame_id && _core) {
-                            uint32_t behind = (uint32_t)(pkt.frame_id - _frameId);
-                            if (behind <= 16) {
-                                while (_frameId < pkt.frame_id) {
-                                    _core->runFrame(_core);
-                                    _frameId++;
-                                }
-                                aligned = YES;
+                    if (!_inRunFrame && _frameId < pkt.frame_id && _core) {
+                        uint32_t behind = (uint32_t)(pkt.frame_id - _frameId);
+                        if (behind <= 16) {
+                            while (_frameId < pkt.frame_id) {
+                                _core->runFrame(_core);
+                                _frameId++;
                             }
+                            aligned = YES;
                         }
-                    } else {
-                        aligned = YES;
                     }
                     if (aligned) _frameId = pkt.frame_id;
                     _remoteFrameId = pkt.frame_id;
@@ -1694,10 +1600,7 @@ static void* s_emu_thread_main(void* arg) {
     } else if (hdr->type == PKT_STATE_ACK) {
         GBAPacketStateAck ack;
         if ([self recvExpected:hdr out:&ack size:sizeof(ack)] && _playerId == 0) {
-            if (_pendingSnapshotAck) {
-                /* Ack for the join-time full snapshot; not a state-sync barrier. */
-                _pendingSnapshotAck = false;
-            } else if (ack.frame_id == _expectedStateAckFrame && ack.kind == _expectedStateAckKind) {
+            if (ack.frame_id == _expectedStateAckFrame && ack.kind == _expectedStateAckKind) {
                 _stateAckReceived = true;
                 _stateAckOk = (ack.ok != 0);
                 _stateAckKind = ack.kind;
@@ -1768,7 +1671,12 @@ static void* s_emu_thread_main(void* arg) {
     if (_socketFd >= 0 && _sioWaitingTransferId != 0) {
         [self processNetworkPackets];
         uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        bool keepWaiting = !_sioReplyReady && _peerInSio && _socketFd >= 0 &&
+        /* Always wait for the peer reply until the bounded deadline; do not
+         * gate on the lagging _peerInSio heuristic (link handshakes start
+         * transfers before it is confirmed). A connected Guest answers every
+         * PKT_SIO_MULTI (0xFFFF outside SIO), and a stalled peer still times
+         * out after the deadline. */
+        bool keepWaiting = !_sioReplyReady && _socketFd >= 0 &&
                            nowNs < _sioWaitDeadlineNs;
         if (keepWaiting) {
             if (mTimingIsScheduled(&_gba->timing, &_sioEvent)) {
@@ -1842,16 +1750,11 @@ static void* s_emu_thread_main(void* arg) {
                 /* ALWAYS put a started transfer on the wire while connected.
                  * Gating the send on peerInSio deadlocked the "Waiting for
                  * other players" handshake: peerInSio is the Host's lagging
-                 * belief about the Guest's SIO state (established via ACK, or
-                 * never, if the game's RCNT/SIOCNT writes don't match the
-                 * localInSio heuristic). The handshake game starts transfers
-                 * before that belief is confirmed, so a gated Host never sent
-                 * and the Guest's BUSY waited forever. finishSIOTransfer still
-                 * only BLOCKS the wait while peerInSio is true, so a truly
-                 * idle/unanswered peer completes with 0xFFFF after the transfer
-                 * timer (zero-freeze preserved); the Guest completes off the
-                 * live siocnt mode bits, so it answers even while peerInSio
-                 * is still false. */
+                 * belief about the Guest's SIO state. The wait for the Guest's
+                 * answer is likewise not gated on peerInSio: the Guest
+                 * completes/answers using its actual SIOCNT mode bits, and the
+                 * bounded wait deadline still completes with 0xFFFF if the
+                 * peer is truly stalled. */
                 _sioWaitingTransferId = ++_transferCounter;
                 _sioReplyReady = false;
                 _sioReplyData = 0xFFFF;
@@ -1885,6 +1788,9 @@ static void* s_emu_thread_main(void* arg) {
                  * timer instead would fire before the Wi-Fi packet and hand
                  * the game the Host's stale/own word. */
                 if ((_gba->sio.siocnt & 0x0080) == 0) {
+                    /* Latch SIOMLT_SEND when the Guest's own transfer starts so
+                     * later register writes while BUSY cannot leak into the reply. */
+                    _sioStartWord = _localSendData;
                     uint16_t cnt = (value & ~0x00BC) | ((_playerId & 0x03) << 4) | 0x008C;
                     _sioPendingSiocnt = cnt;
                     _gba->sio.siocnt = cnt;
@@ -1936,7 +1842,6 @@ static void* s_emu_thread_main(void* arg) {
             _lastHeartbeatNs = 0;
             _stateAckReceived = false;
             _stateAckOk = false;
-            _pendingSnapshotAck = false;
             _pauseAckReceived = false;
             _isConnected = YES;
             _linkMode = GBALinkModeConnected;
